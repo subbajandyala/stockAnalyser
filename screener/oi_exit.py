@@ -38,6 +38,8 @@ TP_MIN = 0.0
 TP_NEED_OI = False
 TIME_STOP = 0
 TIME_GAIN = 5.0
+TRAIL_AT = 0.0      # OI_TRAIL_AT (e.g. 20): from this best gain the bot trails on the option's own chart
+                    # (screener/oi_optchart.trail_out) — here only the hard stop / SL and 15:15 stay
 
 
 def _mins(a_hm: str, b_hm: str) -> int:
@@ -69,15 +71,20 @@ def check(tr: dict, g: pd.DataFrame, gp: pd.DataFrame | None, hm: str) -> tuple[
     tr["best_prem"] = max(tr.get("best_prem", e), prem)
     gain = (prem / e - 1) * 100
     tr["last_prem"], tr["last_spot"] = prem, spot
+    trailing = bool(TRAIL_AT) and (tr["best_prem"] / e - 1) * 100 >= TRAIL_AT
+    if trailing:
+        tr["trailing"] = True
     if hm >= EXIT_BY:
         return "time", f"{EXIT_BY[:2]}:{EXIT_BY[2:]} square-off", prem
-    if (spot < tr["stop"]) if ce else (spot > tr["stop"]):
+    if not trailing and ((spot < tr["stop"]) if ce else (spot > tr["stop"])):
         return "stop", f"move failed — stock {spot:g} back {'below' if ce else 'above'} {tr['stop']:g}", prem
     if SL_PCT and gain <= -SL_PCT:
         return "stop", f"stop-loss −{SL_PCT:g}% (premium {gain:+.0f}%)", prem
     if gain <= -HARD_STOP_PCT:
         return "stop", f"premium {gain:+.0f}% (hard stop −{HARD_STOP_PCT:g}%)", prem
     best_gain = (tr["best_prem"] / e - 1) * 100
+    if trailing:                       # the option-chart trail decides from here (the bot checks it)
+        return None, "", None
     locked = best_gain >= LOCK_AT_PCT and gain <= best_gain / 2
     if TIME_STOP and tr.get("opened") and _mins(tr["opened"], hm) >= TIME_STOP and gain < TIME_GAIN \
             and best_gain < LOCK_AT_PCT:

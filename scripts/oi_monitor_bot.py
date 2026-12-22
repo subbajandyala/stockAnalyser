@@ -43,6 +43,15 @@ Trigger (OI_TRIGGER): start (default) = buy when a move BEGINS — screener/oi_s
   OI_TP_MIN=15 · OI_TP_NEED_OI=1   take profit on the turn only from +15 % and with the OI sign.
   OI_LOCK_AT=30        profit lock from +30 % (default 20).
   OI_TIME_STOP=45      out if the trade is not +5 % after 45 min ("not working").
+  The option's own 5-min chart (screener/oi_optchart.py, all off unless set):
+  OI_TRAIL_AT=20       once the premium has been +20 %: the stock stop, take-profit on the turn, profit lock and
+                       opposite alert candle are off; out when an option 5-min candle closes below its Supertrend
+                       (10, 2). Hard stop −25 % and 15:15 stay. Pushes 📈 TRAILING when it starts.
+  OI_OPT_TREND=1       buy only when the option's last closed 5-min candle is above its Supertrend and its VWAP.
+  OI_CONFIRM=1         don't buy on the breakout scan: the next 5-min candle of the stock must also close beyond
+                       the level with the option's candle green → buy, else cancelled (OI_CONFIRM_BARS=1).
+  OI_MAX_INDEX_MOVE=1  no new order once NIFTY is already ≥ 1 % from yesterday's close in the trade's direction.
+  OI_LAST_ORDER=1230   (existing) no new orders from 12:30 instead of 14:30.
   strong = the old trigger below (STRONG vs yesterday's close, then the rules).
 Order rules for OI_TRIGGER=strong (screener/oi_rules.py, OI_NEW_RULES=1 default; 0 = buy every new signal):
   before 09:40      EARLY — decided at the first scan from 09:40 where the stock is still STRONG
@@ -96,6 +105,7 @@ from screener import oi_monitor as om
 from screener import oi_entry
 from screener import oi_start
 from screener import oi_exit
+from screener import oi_optchart
 from screener import alert_candle as ac
 from screener import oi_rules as rules
 
@@ -713,6 +723,20 @@ def main() -> None:
         oi_exit.TP_NEED_OI = e.get("OI_TP_NEED_OI", "0") == "1"    # … and the OI sign must be one of the two
         oi_exit.TIME_STOP = int(float(e.get("OI_TIME_STOP") or 0))  # e.g. 45: out if not +5 % after 45 min
         oi_exit.LOCK_AT_PCT = float(e.get("OI_LOCK_AT") or oi_exit.LOCK_AT_PCT)
+        oi_exit.TRAIL_AT = float(e.get("OI_TRAIL_AT") or 0)         # e.g. 20: from +20 % trail on the option chart
+        oc = oi_optchart.OptCharts(kite, today, naive)               # option 5-min candles (screener/oi_optchart.py)
+
+        def opt_m5(ts, exchange: str = "NFO"):
+            try:
+                return oc.m5(ts, exchange)
+            except Exception as ex:
+                logs.append(f"{ts}: option 5-min candles n/a ({ex})")
+                return None
+
+        def at_hm(hm_: str) -> pd.Timestamp:
+            """The 5-min candle that starts at / after scan time HHMM."""
+            t = datetime.datetime.combine(today, datetime.time(int(hm_[:2]), int(hm_[2:4])))
+            return pd.Timestamp(t).floor("5min")
         held = None
         for key, tr in trades.items():
             if tr.get("closed") or not manage:
@@ -751,8 +775,17 @@ def main() -> None:
                     g_now = pd.concat([g_now, extra], ignore_index=True)
                 except Exception as ex:
                     logs.append(f"{tr['name']} {tr['ts']}: quote failed ({ex}) — exit check next scan")
+            was_trailing = tr.get("trailing")
             kind, why, prem = oi_exit.check(tr, g_now, g_prev, hm)
-            if kind not in ("time", "stop") and alert_mode != "0":
+            if tr.get("trailing") and not was_trailing and not kind:
+                pushes.append(f"📈 TRAILING — {tr['name']} {tr['ts']}: up {oi_exit.TRAIL_AT:g}%+ "
+                              f"(₹{tr['entry']:g} → best ₹{tr['best_prem']:g}) — stock stop off, now exits when the "
+                              f"option's 5-min candle closes below its Supertrend")
+            if not kind and tr.get("trailing"):
+                why_t = oi_optchart.trail_out(opt_m5(tr["ts"], tr.get("exchange", "NFO")), at_hm(tr["opened"]))
+                if why_t and tr.get("last_prem"):
+                    kind, why, prem = "profit", "trail: " + why_t, tr["last_prem"]
+            if kind not in ("time", "stop") and alert_mode != "0" and not tr.get("trailing"):
                 why_a = alert_check(tr)                         # opposite 5-EMA alert candle broken
                 if why_a and tr.get("last_prem"):
                     kind, why, prem = "profit", why_a, tr["last_prem"]
@@ -796,6 +829,29 @@ def main() -> None:
         oi_entry.RETEST_UNTIL = e.get("OI_RETEST_UNTIL", oi_entry.RETEST_UNTIL).replace(":", "")
         oi_entry.RETEST_MIN = int(float(e.get("OI_RETEST_MIN") or oi_entry.RETEST_MIN))
         armed_s = sent.setdefault("_armed_start", {})
+        opt_trend = e.get("OI_OPT_TREND", "0") == "1"                 # buy only when the option's chart is rising
+        confirm = e.get("OI_CONFIRM", "0") == "1"                     # wait for the next 5-min candle to confirm
+        confirm_bars = max(1, int(float(e.get("OI_CONFIRM_BARS") or 1)))
+        max_idx = float(e.get("OI_MAX_INDEX_MOVE") or 0)              # e.g. 1.0: NIFTY already 1 % the trade's way → no
+        pending = sent.setdefault("_confirm", {})
+        kd_i: dict = {}
+
+        def late_checks(name: str, side: str, ts) -> str | None:
+            """OI_MAX_INDEX_MOVE / OI_OPT_TREND → why not to buy now, or None."""
+            if max_idx:
+                try:
+                    if "kd" not in kd_i:
+                        kd_i["kd"] = rules.KiteData(kite)
+                    w = oi_optchart.index_moved(kd_i["kd"], today, naive, side, max_idx, rules.last_closed)
+                    if w:
+                        return "📉 " + w
+                except Exception as ex:
+                    logs.append(f"{name}: NIFTY move check n/a ({ex})")
+            if opt_trend and ts:
+                ok, txt = oi_optchart.trend_ok(opt_m5(ts), today)
+                if not ok:
+                    return "📊 " + txt
+            return None
         peaks_cache: dict = {}
 
         def peaks_of(name: str) -> dict:
@@ -874,6 +930,41 @@ def main() -> None:
                           f"   stop: stock back {'below' if arm['side'] == 'CE' else 'above'} {arm['stop']:g}\n"
                           f"   {arm.get('ctx', '')}\n   {res_line}{extra}")
 
+        # ── waiting for the second candle (OI_CONFIRM=1): confirmed → buy, else cancel
+        for key, p in list(pending.items()):
+            icon = "🟢" if p["side"] == "CE" else "🔴"
+            if hm4 >= last_order:
+                act, why = "cancel", f"{last_order[:2]}:{last_order[2:]} — no new orders"
+            else:
+                act, why = oi_optchart.confirm_step(m5_of(p["name"]), opt_m5(p["ts"]), p["side"], p["level"],
+                                                    at_hm(p["hm"]), confirm_bars)
+            if act is None:
+                continue
+            pending.pop(key)
+            if act == "cancel":
+                pushes.append(f"{icon} {p['name']} {p['side']} — ❌ CANCELLED: {why}")
+                continue
+            r = atm_r(p["name"], p["side"])
+            if r is None:
+                continue
+            k = r["option"]["strike"]
+            g = snap[snap["name"] == p["name"]]
+            row = g[(g["strike"] == k) & (g["type"] == p["side"])]
+            ts_now = row.iloc[0]["ts"] if len(row) else None
+            ask = float(row.iloc[0]["ask"] or row.iloc[0]["ltp"] or 0) if len(row) else 0.0
+            blk = entry_blocked(p["name"], p["side"], k) or late_checks(p["name"], p["side"], ts_now)
+            if blk:
+                pushes.append(f"{icon} {p['name']} {p['side']} — confirmed, but ❌ no order: {blk}")
+                continue
+            fill: dict = {}
+            res_line = order(r, fill)
+            rec = {"name": p["name"], "side": p["side"], "level": p["level"], "stop": p["stop"],
+                   "entry_spot": float(g["spot"].iloc[0]), "opened": hm}
+            extra = record(key, rec, fill, ts_now, ask)
+            pushes.append(f"{icon} {p['name']} {p['side']} — ✅ CONFIRMED BUY {k:g} {p['side']} @ ₹{ask:g}: {why}\n"
+                          f"   stop: stock back {'below' if p['side'] == 'CE' else 'above'} {p['stop']:g}\n"
+                          f"   {p.get('ctx', '')}\n   {res_line}{extra}")
+
         for s in found:
             key = f"{s['name']}|{s['signal']}"
             if key in started:
@@ -921,6 +1012,16 @@ def main() -> None:
                               f"floor there (within {oi_entry.RETEST_MIN} min, before {until[:2]}:{until[2:]})")
                 continue
             blk = entry_blocked(s["name"], s["signal"], s["option"]["strike"])
+            if blk:
+                pushes.append(f"{head}\n   {ctx}\n   ❌ no order: {blk}")
+                continue
+            if confirm:                                      # buy only after the next 5-min candle confirms
+                pending[key] = {"name": s["name"], "side": s["signal"], "level": s["level"], "stop": s["stop"],
+                                "hm": hm, "ts": s["ts"], "ctx": ctx}
+                pushes.append(f"{head}\n   {ctx}\n   ⏳ CONFIRM — buy only if the next 5-min candle also closes "
+                              f"{'above' if s['signal'] == 'CE' else 'below'} {s['level']:g} with the option green")
+                continue
+            blk = late_checks(s["name"], s["signal"], s["ts"])
             if blk:
                 pushes.append(f"{head}\n   {ctx}\n   ❌ no order: {blk}")
                 continue
