@@ -44,9 +44,10 @@ Trigger (OI_TRIGGER): start (default) = buy when a move BEGINS — screener/oi_s
   OI_LOCK_AT=30        profit lock from +30 % (default 20).
   OI_TIME_STOP=45      out if the trade is not +5 % after 45 min ("not working").
   The option's own 5-min chart (screener/oi_optchart.py, all off unless set):
-  OI_TRAIL_AT=20       once the premium has been +20 %: the stock stop, take-profit on the turn, profit lock and
-                       opposite alert candle are off; out when an option 5-min candle closes below its Supertrend
-                       (10, 2). Hard stop −25 % and 15:15 stay. Pushes 📈 TRAILING when it starts.
+  OI_TRAIL_AT=20       take-profit on the turn, profit lock and opposite alert candle are off. Below +20 %: stock
+                       back past the stop, hard stop −25 % (and OI_SL_ORDER / OI_TIME_STOP if set). Once +20 %: the
+                       stock stop is off too; out when an option 5-min candle closes below its Supertrend (10, 2).
+                       Hard stop −25 % and 15:15 always. Pushes 📈 TRAILING when it starts.
   OI_OPT_TREND=1       buy only when the option's last closed 5-min candle is above its Supertrend and its VWAP.
   OI_CONFIRM=1         don't buy on the breakout scan: the next 5-min candle of the stock must also close beyond
                        the level with the option's candle green → buy, else cancelled (OI_CONFIRM_BARS=1).
@@ -785,7 +786,7 @@ def main() -> None:
                 why_t = oi_optchart.trail_out(opt_m5(tr["ts"], tr.get("exchange", "NFO")), at_hm(tr["opened"]))
                 if why_t and tr.get("last_prem"):
                     kind, why, prem = "profit", "trail: " + why_t, tr["last_prem"]
-            if kind not in ("time", "stop") and alert_mode != "0" and not tr.get("trailing"):
+            if kind not in ("time", "stop") and alert_mode != "0" and not oi_exit.TRAIL_AT:
                 why_a = alert_check(tr)                         # opposite 5-EMA alert candle broken
                 if why_a and tr.get("last_prem"):
                     kind, why, prem = "profit", why_a, tr["last_prem"]

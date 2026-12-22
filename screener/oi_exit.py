@@ -83,8 +83,8 @@ def check(tr: dict, g: pd.DataFrame, gp: pd.DataFrame | None, hm: str) -> tuple[
     if gain <= -HARD_STOP_PCT:
         return "stop", f"premium {gain:+.0f}% (hard stop −{HARD_STOP_PCT:g}%)", prem
     best_gain = (tr["best_prem"] / e - 1) * 100
-    if trailing:                       # the option-chart trail decides from here (the bot checks it)
-        return None, "", None
+    if TRAIL_AT:                       # trail mode: no take-profit on the turn / profit lock at any gain —
+        return None, "", None          # below TRAIL_AT only the stops above; from it the option-chart trail
     locked = best_gain >= LOCK_AT_PCT and gain <= best_gain / 2
     if TIME_STOP and tr.get("opened") and _mins(tr["opened"], hm) >= TIME_STOP and gain < TIME_GAIN \
             and best_gain < LOCK_AT_PCT:
