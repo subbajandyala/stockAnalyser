@@ -35,7 +35,7 @@ Exits — OITR_LOTS (2) lots per alert, on a ladder of index levels: previous-da
   emergency (all lots): 🚪 day bias turned away (2 scans, same strike set) · 🚪 opposite ⚡ OI jump ·
             ❌ premium −25% · ⏰ 15:15. No opposite alert while a trade is open.
 Orders (OITR_AUTO_TRADE=1 in .env; off by default — alerts only):
-  each BUY alert buys OITR_LOTS (2) lots of the alert's option, LIMIT just above the ask (cancelled if not
+  each BUY alert buys as many lots as the funds cover, up to OITR_LOTS (2), of the alert's option, LIMIT just above the ask (cancelled if not
   filled in 8 s), product OITR_PRODUCT (MIS); a stop-loss SELL in Kite OITR_SAFETY_SL (30) % below the fill is
   a safety net if the bot stops. Every exit push sells its lots (lot 1 / the rest), never more than the open
   position; an unfilled sell is retried next minute. OITR_TRADE_NAMES (NIFTY,SENSEX), OITR_MAX_ORDERS (20/day).
@@ -863,12 +863,23 @@ def buy_trade(kite: KiteConnect, e: dict, tr: dict, lot: int, product: str) -> s
     """LIMIT BUY lots × lot of the alert's option just above the ask; on a fill, a stop-loss SELL in Kite
     OITR_SAFETY_SL % below as a safety net (the bot's own level exits come first). Fills go in tr["pos"]."""
     ts, ex = tr["ts"], tr["ex"]
-    qty = lot * tr["lots0"]
     try:
         q = kite.quote([f"{ex}:{ts}"])[f"{ex}:{ts}"]
         ask = float(((q.get("depth") or {}).get("sell") or [{}])[0].get("price") or 0)
         ref = max(ask, float(q.get("last_price") or 0))
         price = tick(ref * 1.005)
+        cap = int(cfg(e, "OITR_LOTS", 2))
+        try:                                             # as many lots as the funds cover, up to OITR_LOTS
+            m = kite.margins(segment="equity")
+            avail = float(m.get("net") or m.get("available", {}).get("live_balance") or 0)
+            n = min(cap, int(avail // (lot * price * 1.02)))
+        except Exception as ex_:
+            print(f"funds check failed ({ex_!r}) — trying {cap} lots")
+            avail, n = None, cap
+        if n < 1:
+            return (f"no order — funds ₹{avail:,.0f} < 1 lot ({lot} × ₹{price:g} = ₹{lot * price:,.0f})"
+                    if avail is not None else "no order — no funds")
+        qty = lot * n
         oid = kite.place_order(variety=kite.VARIETY_REGULAR, exchange=ex, tradingsymbol=ts,
                                transaction_type=kite.TRANSACTION_TYPE_BUY, quantity=qty, product=product,
                                order_type=kite.ORDER_TYPE_LIMIT, price=price, tag="oitrend")
@@ -879,7 +890,8 @@ def buy_trade(kite: KiteConnect, e: dict, tr: dict, lot: int, product: str) -> s
         return f"order ✗ BUY {ts} {qty} @ ₹{price:g} — {status}" + (f": {why}" if why else "")
     avg = avg or price
     tr["pos"] = {"qty": filled, "fill": avg, "product": product, "lot": lot}
-    txt = f"order ✓ BUY {ts} {filled} @ ₹{avg:g} {product}" + (f" (part of {qty})" if filled < qty else "")
+    txt = f"order ✓ BUY {ts} {filled // lot} lot{'s' if filled // lot != 1 else ''} ({filled}) @ ₹{avg:g} {product}" \
+        + (f" (part of {qty})" if filled < qty else "")
     pct = cfg(e, "OITR_SAFETY_SL", 30)
     if pct:
         trig = max(0.05, tick(avg * (1 - pct / 100)))
@@ -919,7 +931,8 @@ def sell_trade(kite: KiteConnect, tr: dict, lots: int, final: bool, pending: lis
     pos = tr.get("pos")
     if not pos or pos.get("qty", 0) <= 0:
         return "no position held — nothing to sell"
-    want = pos["qty"] if final else min(pos["qty"], pos["lot"] * lots)
+    held = pos["qty"] // pos["lot"]                        # first level books half (1 of 2, 2 of 4; 1 of 1)
+    want = pos["qty"] if final else min(pos["qty"], pos["lot"] * max(1, (held + 1) // 2))
     sid = pos.get("sl_oid")
     if sid:
         try:
