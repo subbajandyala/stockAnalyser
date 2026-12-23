@@ -26,7 +26,7 @@ Alerts (09:30–15:00; expiry day of the watched expiry until 14:30):
   Skipped: index within 0.15 % of the opposite OI wall (no room), premiums not agreeing.
   While an alert is open, the same side does not alert again; the opposite side closes it (reversal).
 
-Exit pushes for every open alert: 🎯 TARGET (wall reached) · ❌ STOP (index level broken or premium −25 %)
+Exit pushes for every open alert: 🚪 day bias turned away (2 scans, same strike set) · 🎯 TARGET (wall reached) · ❌ STOP (index level broken or premium −25 %)
   · 🚪 EXIT (opposite OI jump, or the 15-min flow turned against it) · ⏰ 15:15. Each with premium now and P&L %.
 Day report at 16:00 (push): every alert — entry, exit, time held, index move, option result, ₹ for 1 lot,
   totals by tag — plus scorecard.csv. Manual: --report [YYYY-MM-DD].
@@ -318,6 +318,21 @@ def flow(rows: list[dict], e: dict) -> dict:
     return out
 
 
+def bias_turned(rows: list[dict], side: str, tr: dict) -> bool:
+    """Exit when the day bias moves away from the trade for 2 scans in a row on the same strike set (a strike
+    re-centre is not a market change). A trade entered with the bias (BULLISH for CE) exits when it is no longer
+    that; a trade entered without it exits only when the bias turns fully against it."""
+    same = same_set(rows)
+    if len(same) < 3 or any(rows[-i] is not same[-i] for i in (1, 2, 3)):
+        return False                                       # needs 3 scans on the current strike set
+    want = "BULLISH" if side == "CE" else "BEARISH"
+    opposite = "BEARISH" if side == "CE" else "BULLISH"
+    last2 = [bias(r["ce_chg"], r["pe_chg"])[0] for r in same[-2:]]
+    if tr.get("bias", want if tr.get("tag") == "STRONG" else "") == want:
+        return all(b != want for b in last2)
+    return all(b == opposite for b in last2)
+
+
 def flow_text(f: dict) -> str:
     if "d_ce" not in f:
         return "15-min flow: building history"
@@ -436,6 +451,9 @@ class Engine:
                 why, icon = f"index reached the wall {tr['target']:g}", "🎯 TARGET"
             elif peak_gain >= 20 and gain <= peak_gain / 2:
                 why, icon = f"gave back half of the gain (best was {peak_gain:+.0f}%)", "🔒 BOOK"
+            elif bias_turned(rows, side, tr):
+                why, icon = (f"day bias turned {f['bias']} (was {tr.get('bias', '?')} at entry) — "
+                             f"COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])}"), "🚪 EXIT"
             elif j and j["big"] and j["dir"] != side:
                 why, icon = f"OI reversed — {jump_text(j)}", "🚪 EXIT"
             elif against:
@@ -531,7 +549,7 @@ class Engine:
                         L.update(exit=hm, exit_prem=p_now, exit_pnl=round(pnl, 1), exit_why="🔄 EXIT", exit_spot=spot,
                                  peak=tr.get("peak"))
             st["open"][side] = {"time": hm, "spot": spot, "stop": stop, "target": target, "opt": opt, "ts": ts,
-                                "token": tok, "ex": ex, "prem": prem, "tag": tag}
+                                "token": tok, "ex": ex, "prem": prem, "tag": tag, "bias": f["bias"]}
             st[f"last_{kind}_{side}"] = hm
             self.log.append({"lot": self.lot, "index": self.name, "time": hm, "kind": kind, "side": side, "tag": tag,
                              "type": mtype,
