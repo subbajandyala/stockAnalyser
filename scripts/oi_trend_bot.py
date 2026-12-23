@@ -1,34 +1,41 @@
 """
-Index OI-trend bot — "Trending OI" style (change in OI since yesterday's close, CE vs PE, on the strikes
-around ATM of the nearest expiry), every minute, ntfy alerts only. It NEVER places orders.
+Index OI-trend bot — NiftyTrader "Trending OI" style, every minute, ntfy alerts only. It NEVER places orders.
 
-Each scan, per index (OITR_SYMBOLS, default NIFTY,SENSEX):
-  strikes   ATM ± OITR_STRIKES (5) of the nearest expiry (NIFTY step 50, SENSEX 100, BANKNIFTY 100)
-  CE chg    Σ (OI now − OI at yesterday's close) of those calls; PE chg the same for puts (in lots)
-  Diff %    (PE chg − CE chg) / (|PE chg| + |CE chg|) — the day's bias: ≥ +20 % BULLISH, ≤ −20 % BEARISH
-  COI PCR   PE chg ÷ CE chg      PCR  Σ PE OI ÷ Σ CE OI      Vol PCR  Σ PE volume ÷ Σ CE volume
+Every scan, per index (OITR_SYMBOLS, default NIFTY,SENSEX), on ATM ± OITR_STRIKES (5) of the nearest expiry
+(one strike set for the day, re-centred only after a 3-strike move):
+  CE chg / PE chg   Σ (OI now − OI at yesterday's close) of those calls / puts, in lots
+  gap               PE chg − CE chg  (NiftyTrader "Diff in OI"); its 1-minute move = "Chg. in Dir."
+  weighted gap      the same with near-ATM strikes counted fully, 2–3 strikes away 0.6, further 0.3
+  day bias          (PE chg − CE chg) / (|PE| + |CE|): ≥ +20 % BULLISH, ≤ −20 % BEARISH
+  COI PCR, PCR, Vol PCR, the ATM CE / PE premiums, the current-month future's price and OI
 
-⚡ JUMP (1 minute, the fast alert): the gap PE chg − CE chg moves ≥ OITR_JUMP_X (3)× its normal minute move
-  of the day, option volume that minute ≥ OITR_JUMP_VOL (2)× the day's average, index moving the same way.
-  Tag STRONG (15-min flow + day agree) / EARLY (flow not yet) / AGAINST DAY. Same side again after
-  OITR_JUMP_COOLDOWN (10) min.
-Signal = the last OITR_WINDOW (15) minutes of FLOW, confirmed by price:
-  BUY CE    puts added − calls added ≥ OITR_MIN_FLOW (0.5) % of the strikes' total OI, puts at least
-            OITR_RATIO (2)× calls (or calls falling = short covering), and the index UP in those minutes
-  BUY PE    the mirror (call writing beating put writing, index DOWN)
-  STRONG    the day's bias agrees · COUNTER-TREND = against it (smaller size, quicker target)
-  One alert per side; the same side again only after OITR_COOLDOWN (45) min; the other side any time.
-  Each alert: ATM option (next week's on expiry day) with its premium, stop / target from the OI walls,
-  what changed since the last scan, and a suggestion. A summary push every OITR_SUMMARY_MIN (60) min.
+Alerts (09:30–15:00; expiry day of the watched expiry until 14:30):
+  ⚡ JUMP (1 min)  weighted gap moves ≥ OITR_JUMP_X (3)× its normal minute move of the day, option volume that
+                   minute ≥ OITR_JUMP_VOL (2)× the day's average, index the same way, and the premiums agree
+                   (BUY CE: CE premium up and PE premium down; BUY PE the mirror).
+  📊 FLOW (15 min) puts added − calls added ≥ OITR_MIN_FLOW (0.5) % of the strikes' OI, ≥ OITR_RATIO (2)× the
+                   other side (or that side falling), index the same way, premiums agree over the window.
+  Each alert says:
+   - what kind of move: PUT WRITING (floor, holdable) / CALL SHORT COVERING (fast, book quickly) — or the PE mirror
+   - where it happened: the strike with the biggest change that minute and how far from ATM
+   - futures: LONG BUILDUP / SHORT COVERING / SHORT BUILDUP / LONG UNWINDING over the last 5 min
+   - tag: STRONG (15-min flow + day agree) / EARLY / AGAINST DAY; ⭐ BOTH INDEXES when NIFTY and SENSEX jump
+     the same way in the same minute
+   - option + premium, stop (index level and premium), target (the biggest OI wall), a suggestion
+  Skipped: index within 0.15 % of the opposite OI wall (no room), premiums not agreeing.
+  While an alert is open, the same side does not alert again; the opposite side closes it (reversal).
 
-Settings (.env, all optional): OITR_TOPIC (oi-change-alert-index), OITR_SYMBOLS, OITR_STRIKES, OITR_WINDOW,
-  OITR_MIN_FLOW, OITR_RATIO, OITR_COOLDOWN, OITR_SUMMARY_MIN, OITR_FROM (0930), OITR_UNTIL (1500)
-Data: data/oitrend/<date>/<SYM>.csv (one row a scan), base.json (yesterday's OI), state.json (alerts).
+Exit pushes for every open alert: 🎯 TARGET (wall reached) · ❌ STOP (index level broken or premium −25 %)
+  · 🚪 EXIT (opposite OI jump, or the 15-min flow turned against it) · ⏰ 15:15. Each with premium now and P&L %.
+Scorecard at 15:25: every alert, its best move in 15 / 30 min, the exit result → push + scorecard.csv.
 
-Cron (UTC; the script itself runs only 09:16–15:25 IST on trading days):
-  * 3-10 * * 1-5 cd /root/stockAnalyser && /root/venv/bin/python scripts/oi_trend_bot.py >> oi_trend.log 2>&1
-Manual: python scripts/oi_trend_bot.py --force --dry-run     (scan now, print, no push)
-        python scripts/oi_trend_bot.py --test-push
+Settings (.env, all optional): OITR_TOPIC (oi-change-alert-index), OITR_SYMBOLS, OITR_STRIKES, OITR_WINDOW (15),
+  OITR_MIN_FLOW, OITR_RATIO, OITR_COOLDOWN (45), OITR_JUMP_X, OITR_JUMP_VOL, OITR_JUMP_COOLDOWN (10),
+  OITR_SUMMARY_MIN (60), OITR_STOP_PCT (0.1, the stop's minimum distance), OITR_FROM (0930), OITR_UNTIL (1500), OITR_EXPIRY_UNTIL (1430), OITR_WALL_PCT (0.15)
+Data: data/oitrend/<date>/<SYM>.csv (one row a scan), base.json, state.json, scorecard.csv.
+
+Cron:  * * * * 1-5 cd /root/stockAnalyser && /root/venv/bin/python scripts/oi_trend_bot.py >> oi_trend.log 2>&1
+Manual: --force --dry-run (scan now, print only) · --test-push · --replay YYYY-MM-DD · --scorecard
 """
 
 from __future__ import annotations
@@ -47,17 +54,21 @@ ROOT = pathlib.Path(__file__).parent.parent
 DATA = ROOT / "data" / "oitrend"
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 RUN_FROM, RUN_TO = datetime.time(9, 16), datetime.time(15, 25)
-INDEX = {  # name: (exchange of options, spot key, strike step)
-    "NIFTY": ("NFO", "NSE:NIFTY 50", 50),
-    "BANKNIFTY": ("NFO", "NSE:NIFTY BANK", 100),
-    "SENSEX": ("BFO", "BSE:SENSEX", 100),
+INDEX = {  # name: (exchange of options, spot key, spot token)
+    "NIFTY": ("NFO", "NSE:NIFTY 50", 256265),
+    "BANKNIFTY": ("NFO", "NSE:NIFTY BANK", 260105),
+    "SENSEX": ("BFO", "BSE:SENSEX", 265),
 }
-FIELDS = ["time", "spot", "ce_chg", "pe_chg", "ce_oi", "pe_oi", "ce_vol", "pe_vol", "atm", "expiry"]
+FIELDS = ["time", "spot", "ce_chg", "pe_chg", "ce_oi", "pe_oi", "ce_vol", "pe_vol", "wgap", "ce_prem", "pe_prem",
+          "fut", "fut_oi", "atm", "expiry"]
+EXIT_AT = "15:15"
 
+
+# ───────────────────────── helpers ─────────────────────────
 
 def env() -> dict:
     e = {}
-    for p in (ROOT / ".env", ROOT / ".env.local"):
+    for p in (ROOT / ".env",):
         if p.exists():
             for line in p.read_text().splitlines():
                 line = line.strip()
@@ -65,6 +76,13 @@ def env() -> dict:
                     k, v = line.split("=", 1)
                     e[k.strip()] = v.strip().strip('"').strip("'")
     return e
+
+
+def cfg(e: dict, key: str, default: float) -> float:
+    try:
+        return float(e.get(key) or default)
+    except ValueError:
+        return float(default)
 
 
 def push(topic: str, title: str, body: str, prio: str = "high") -> None:
@@ -76,29 +94,54 @@ def push(topic: str, title: str, body: str, prio: str = "high") -> None:
 
 
 def lakh(lots: float) -> str:
-    """Lots in a short Indian style: 12,345 / 1.23 L."""
     return f"{lots / 1e5:+.2f} L" if abs(lots) >= 1e5 else f"{lots:+,.0f}"
 
 
+def mins(a: str, b: str) -> int:
+    """Minutes from HH:MM a to HH:MM b."""
+    return int((datetime.datetime.strptime(b, "%H:%M") - datetime.datetime.strptime(a, "%H:%M")).total_seconds() // 60)
+
+
+def names_of(e: dict) -> list[str]:
+    return [x.strip().upper() for x in (e.get("OITR_SYMBOLS") or "NIFTY,SENSEX").split(",")
+            if x.strip().upper() in INDEX]
+
+
+def kite_of(e: dict) -> KiteConnect:
+    k = KiteConnect(e.get("KITE_API_KEY", ""))
+    k.set_access_token(e.get("KITE_ACCESS_TOKEN", ""))
+    return k
+
+
 def instruments(kite: KiteConnect, today: datetime.date, names: list[str]) -> dict:
-    """{name: {expiry: [{strike, type, ts, token, lot}, ...]}} for the next 2 expiries, cached per day."""
+    """{name: {expiry: [legs]}, "_fut": {name: {ts, token, ex}}} — the next 2 option expiries and the nearest
+    future, cached for the day."""
+    DATA.mkdir(parents=True, exist_ok=True)
     p = DATA / f"instr_{today}.json"
     if p.exists():
         d = json.loads(p.read_text())
-        if all(n in d for n in names):
+        if all(n in d for n in names) and "_fut" in d:
             return d
-    out: dict = {}
+    out: dict = {"_fut": {}}
+    futs: dict = {}
     for ex in sorted({INDEX[n][0] for n in names}):
         for r in kite.instruments(ex):
             n = r["name"]
-            if n in names and r["instrument_type"] in ("CE", "PE") and r["expiry"] >= today:
+            if n not in names or r["expiry"] < today:
+                continue
+            if r["instrument_type"] in ("CE", "PE"):
                 out.setdefault(n, {}).setdefault(str(r["expiry"]), []).append(
                     {"strike": float(r["strike"]), "type": r["instrument_type"], "ts": r["tradingsymbol"],
                      "token": int(r["instrument_token"]), "lot": int(r["lot_size"] or 1)})
-    for n in out:
-        keep = sorted(out[n])[:2]
-        out[n] = {x: out[n][x] for x in keep}
-    DATA.mkdir(parents=True, exist_ok=True)
+            elif r["instrument_type"] == "FUT":
+                futs.setdefault(n, []).append((r["expiry"], r["tradingsymbol"], int(r["instrument_token"]), ex))
+    for n in names:
+        if n in out:
+            keep = sorted(out[n])[:2]
+            out[n] = {x: out[n][x] for x in keep}
+        if futs.get(n):
+            _, ts, tok, ex = min(futs[n])
+            out["_fut"][n] = {"ts": ts, "token": tok, "ex": ex}
     p.write_text(json.dumps(out))
     for old in DATA.glob("instr_*.json"):
         if old != p:
@@ -106,20 +149,35 @@ def instruments(kite: KiteConnect, today: datetime.date, names: list[str]) -> di
     return out
 
 
-def prev_oi(kite: KiteConnect, token: int, today: datetime.date) -> float | None:
-    """The contract's OI at the last close before today (daily candle with OI)."""
-    rows = kite.historical_data(token, datetime.datetime.combine(today - datetime.timedelta(days=10),
-                                                                 datetime.time(9, 15)),
-                                datetime.datetime.combine(today - datetime.timedelta(days=1), datetime.time(15, 30)),
+def prev_oi(kite: KiteConnect, token: int, day: datetime.date) -> float:
+    rows = kite.historical_data(token, datetime.datetime.combine(day - datetime.timedelta(days=10), datetime.time(9, 15)),
+                                datetime.datetime.combine(day - datetime.timedelta(days=1), datetime.time(15, 30)),
                                 "day", oi=True)
-    return float(rows[-1]["oi"]) if rows else None
+    return float(rows[-1]["oi"]) if rows else 0.0
 
 
-def load_rows(p: pathlib.Path) -> list[dict]:
-    if not p.exists():
-        return []
-    with p.open() as fh:
-        return [{k: (v if k in ("time", "expiry") else float(v)) for k, v in r.items()} for r in csv.DictReader(fh)]
+def weight(k: float, center: float, step: float) -> float:
+    d = abs(k - center) / step if step else 0
+    return 1.0 if d <= 1 else 0.6 if d <= 3 else 0.3
+
+
+def build_row(hm: str, spot: float, per: dict, base: dict, center: float, step: float, expiry: str,
+              fut: float, fut_oi: float) -> dict:
+    """per: {(strike, type): {oi, vol, ltp}} in lots; base: {(strike, type): yesterday's OI in lots}."""
+    a = {"CE": [0.0, 0.0, 0.0, 0.0], "PE": [0.0, 0.0, 0.0, 0.0]}   # chg, oi, vol, weighted chg
+    for (k, t), v in per.items():
+        if (k, t) not in base:
+            continue
+        c = v["oi"] - base[(k, t)]
+        x = a[t]
+        x[0] += c
+        x[1] += v["oi"]
+        x[2] += v["vol"]
+        x[3] += c * weight(k, center, step)
+    return {"time": hm, "spot": spot, "ce_chg": a["CE"][0], "pe_chg": a["PE"][0], "ce_oi": a["CE"][1],
+            "pe_oi": a["PE"][1], "ce_vol": a["CE"][2], "pe_vol": a["PE"][2], "wgap": a["PE"][3] - a["CE"][3],
+            "ce_prem": per.get((center, "CE"), {}).get("ltp", 0.0), "pe_prem": per.get((center, "PE"), {}).get("ltp", 0.0),
+            "fut": fut, "fut_oi": fut_oi, "atm": center, "expiry": expiry}
 
 
 def bias(ce: float, pe: float) -> tuple[str, float]:
@@ -132,148 +190,93 @@ def coi_pcr(ce: float, pe: float) -> str:
     return f"{pe / ce:.2f}" if ce > 0 else ("∞" if pe > 0 else "n/a")
 
 
-def scan_index(kite, e, name, today, now, instr, base, quotes_cache, st: dict) -> dict | None:
-    ex, spot_key, step = INDEX[name]
-    exps = sorted(instr.get(name, {}))
-    if not exps:
-        print(f"{name}: no options found")
-        return None
-    expiry = exps[0]
-    buy_exp = exps[1] if expiry == str(today) and len(exps) > 1 else expiry   # expiry day → buy next week
-    spot = float(quotes_cache[spot_key]["last_price"])
-    n = int(e.get("OITR_STRIKES") or 5)
-    legs = instr[name][expiry]
-    strikes = sorted({l["strike"] for l in legs})
-    atm = min(strikes, key=lambda k: abs(k - spot))
-    # one strike set for the day (so a small index move does not swap strikes and fake a flow);
-    # re-centre only after a 3-strike move — the flow then restarts once the window refills
-    c = st.get("center")
-    if c not in strikes or st.get("center_exp") != expiry or abs(strikes.index(c) - strikes.index(atm)) > 3:
-        st.update(center=atm, center_exp=expiry)
-    i = strikes.index(st["center"])
-    pick = set(strikes[max(0, i - n): i + n + 1])
-    sel = [l for l in legs if l["strike"] in pick]
-    q = kite.quote([f"{ex}:{l['ts']}" for l in sel])
-    missing = [l for l in sel if l["ts"] not in base]
-    for l in missing:                                  # yesterday's OI, fetched once per contract per day
-        try:
-            v = prev_oi(kite, l["token"], today)
-            base[l["ts"]] = v if v is not None else 0.0
-        except Exception as ex_:
-            print(f"{l['ts']}: base OI n/a ({ex_})")
-        time.sleep(0.35)
-    lot = sel[0]["lot"] if sel else 1
-    agg = {"CE": [0.0, 0.0, 0.0], "PE": [0.0, 0.0, 0.0]}   # chg, oi, volume (lots)
-    per: dict = {}
-    for l in sel:
-        d = q.get(f"{ex}:{l['ts']}")
-        if not d or l["ts"] not in base:
-            continue
-        oi, b = float(d.get("oi") or 0), float(base[l["ts"]] or 0)
-        a = agg[l["type"]]
-        a[0] += (oi - b) / lot
-        a[1] += oi / lot
-        a[2] += float(d.get("volume") or 0) / lot
-        per[(l["strike"], l["type"])] = {"chg": (oi - b) / lot, "oi": oi / lot,
-                                         "ltp": float(d.get("last_price") or 0)}
-    row = {"time": now.strftime("%H:%M"), "spot": spot, "ce_chg": agg["CE"][0], "pe_chg": agg["PE"][0],
-           "ce_oi": agg["CE"][1], "pe_oi": agg["PE"][1], "ce_vol": agg["CE"][2], "pe_vol": agg["PE"][2],
-           "atm": st["center"], "expiry": expiry}
-    return {"row": row, "per": per, "atm": atm, "expiry": expiry, "buy_exp": buy_exp, "ex": ex, "step": step}
-
-
-def pick_option(kite, instr, name, s, side, spot) -> tuple[str, float]:
-    """ATM option of the buy expiry (next week's on expiry day) and its ask price."""
-    buy = [l for l in instr[name][s["buy_exp"]] if l["type"] == side]
-    if not buy:
-        return f"{s['atm']:g} {side}", 0.0
-    bk = min({l["strike"] for l in buy}, key=lambda x: abs(x - spot))
-    ts = next(l["ts"] for l in buy if l["strike"] == bk)
-    try:
-        q = kite.quote([f"{s['ex']}:{ts}"])[f"{s['ex']}:{ts}"]
-        prem = float(((q.get("depth") or {}).get("sell") or [{}])[0].get("price") or q["last_price"])
-    except Exception:
-        prem = 0.0
-    return f"{bk:g} {side} ({s['buy_exp']})", prem
-
-
 def walls(per: dict, spot: float) -> tuple[float | None, float | None]:
-    """Resistance = the strike at/above spot with the most CE OI added; support = at/below with most PE added."""
-    ce = [(v["chg"], k) for (k, t), v in per.items() if t == "CE" and k >= spot]
-    pe = [(v["chg"], k) for (k, t), v in per.items() if t == "PE" and k <= spot]
+    """Resistance = strike ≥ spot with the most CE OI; support = strike ≤ spot with the most PE OI."""
+    ce = [(v["oi"], k) for (k, t), v in per.items() if t == "CE" and k >= spot]
+    pe = [(v["oi"], k) for (k, t), v in per.items() if t == "PE" and k <= spot]
     return (max(ce)[1] if ce else None), (max(pe)[1] if pe else None)
 
 
-def decide(rows: list[dict], e: dict) -> dict:
-    """Bias of the day + the last-window flow → signal (None / CE / PE) and the numbers behind it."""
+# ───────────────────────── analysis ─────────────────────────
+
+def same_set(rows: list[dict]) -> list[dict]:
     now = rows[-1]
-    win = int(e.get("OITR_WINDOW") or 15)
-    t_now = datetime.datetime.strptime(now["time"], "%H:%M")
-    past = None
-    for r in rows[:-1]:
-        if r["atm"] == now["atm"] and r["expiry"] == now["expiry"] and t_now - datetime.datetime.strptime(r["time"], "%H:%M") >= datetime.timedelta(minutes=win):
-            past = r
-    b, dpct = bias(now["ce_chg"], now["pe_chg"])
-    out = {"bias": b, "diff_pct": dpct, "signal": None, "past": past, "win": win}
-    if past is None or past["expiry"] != now["expiry"]:
-        return out
-    d_ce, d_pe = now["ce_chg"] - past["ce_chg"], now["pe_chg"] - past["pe_chg"]
-    d_spot = now["spot"] - past["spot"]
-    min_flow = (now["ce_oi"] + now["pe_oi"]) * float(e.get("OITR_MIN_FLOW") or 0.5) / 100
-    ratio = float(e.get("OITR_RATIO") or 2)
-    out.update(d_ce=d_ce, d_pe=d_pe, d_spot=d_spot, min_flow=min_flow)
-    bull = d_pe - d_ce >= min_flow and (d_ce <= 0 or d_pe >= ratio * d_ce)
-    bear = d_ce - d_pe >= min_flow and (d_pe <= 0 or d_ce >= ratio * d_pe)
-    if bull and d_spot > 0:
-        out["signal"] = "CE"
-    elif bear and d_spot < 0:
-        out["signal"] = "PE"
-    elif bull or bear:
-        out["unconfirmed"] = "CE" if bull else "PE"
-    if out["signal"]:
-        out["strength"] = ("STRONG" if (out["signal"] == "CE") == (b == "BULLISH") and b != "NEUTRAL"
-                           else "COUNTER-TREND" if b != "NEUTRAL" else "NEUTRAL DAY")
-        window = [r["spot"] for r in rows if r["time"] >= past["time"]]
-        out["swing"] = min(window) if out["signal"] == "CE" else max(window)
-    return out
+    return [r for r in rows if r["atm"] == now["atm"] and r["expiry"] == now["expiry"]]
 
 
 def jump(rows: list[dict], e: dict) -> dict | None:
-    """1-minute jump: the gap (PE chg − CE chg) moves ≥ OITR_JUMP_X (3)× its normal minute move of the day,
-    option volume that minute ≥ OITR_JUMP_VOL (2)× the day's average minute, and the index moves the same way.
-    Gap up (puts written / calls covered) + index up → CE;  gap down + index down → PE."""
-    now = rows[-1]
-    same = [r for r in rows if r["atm"] == now["atm"] and r["expiry"] == now["expiry"]]
+    same = same_set(rows)
     if len(same) < 12:
         return None
-    prev = same[-2]
-    gap = (datetime.datetime.strptime(now["time"], "%H:%M") - datetime.datetime.strptime(prev["time"], "%H:%M"))
-    if gap > datetime.timedelta(minutes=3):
+    now, prev = same[-1], same[-2]
+    if mins(prev["time"], now["time"]) > 3:
         return None
-
-    def g(r):
-        return r["pe_chg"] - r["ce_chg"]
-
-    def v(r):
-        return r["ce_vol"] + r["pe_vol"]
     hist = same[3:-1]                                       # skip the opening minutes' noise
-    moves = [abs(g(b) - g(a)) for a, b in zip(hist, hist[1:])]
-    vols = [v(b) - v(a) for a, b in zip(hist, hist[1:])]
+    moves = [abs(b["wgap"] - a["wgap"]) for a, b in zip(hist, hist[1:])]
+    vols = [(b["ce_vol"] + b["pe_vol"]) - (a["ce_vol"] + a["pe_vol"]) for a, b in zip(hist, hist[1:])]
     if len(moves) < 8:
         return None
     norm, vavg = sum(moves) / len(moves), sum(vols) / len(vols)
-    dg, dv, ds = g(now) - g(prev), v(now) - v(prev), now["spot"] - prev["spot"]
-    x, vx = (abs(dg) / norm if norm else 0), (dv / vavg if vavg > 0 else 0)
-    out = {"dg": dg, "x": x, "vx": vx, "ds": ds, "dce": now["ce_chg"] - prev["ce_chg"],
-           "dpe": now["pe_chg"] - prev["pe_chg"], "signal": None}
-    if x >= float(e.get("OITR_JUMP_X") or 3) and vx >= float(e.get("OITR_JUMP_VOL") or 2):
-        if dg > 0 and ds > 0:
-            out["signal"] = "CE"
-        elif dg < 0 and ds < 0:
-            out["signal"] = "PE"
+    dg = now["wgap"] - prev["wgap"]
+    dv = (now["ce_vol"] + now["pe_vol"]) - (prev["ce_vol"] + prev["pe_vol"])
+    j = {"dg": dg, "x": abs(dg) / norm if norm else 0.0, "vx": dv / vavg if vavg > 0 else 0.0,
+         "ds": now["spot"] - prev["spot"], "dce": now["ce_chg"] - prev["ce_chg"],
+         "dpe": now["pe_chg"] - prev["pe_chg"], "dcp": now["ce_prem"] - prev["ce_prem"],
+         "dpp": now["pe_prem"] - prev["pe_prem"], "signal": None, "blocked": ""}
+    j["big"] = j["x"] >= cfg(e, "OITR_JUMP_X", 3) and j["vx"] >= cfg(e, "OITR_JUMP_VOL", 2)
+    j["dir"] = "CE" if dg > 0 else "PE"
+    if j["big"]:
+        side = j["dir"]
+        if (side == "CE") != (j["ds"] > 0) or j["ds"] == 0:
+            j["blocked"] = "index not following"
+        elif not prem_ok(side, j["dcp"], j["dpp"]):
+            j["blocked"] = "premiums not agreeing"
+        else:
+            j["signal"] = side
         recent = [r["spot"] for r in same[-4:]]
-        out["swing"] = min(recent) if dg > 0 else max(recent)
+        j["swing"] = min(recent) if side == "CE" else max(recent)
+    return j
+
+
+def prem_ok(side: str, dcp: float, dpp: float) -> bool:
+    return (dcp > 0 and dpp < 0) if side == "CE" else (dpp > 0 and dcp < 0)
+
+
+def flow(rows: list[dict], e: dict) -> dict:
+    now = rows[-1]
+    win = int(cfg(e, "OITR_WINDOW", 15))
+    b, dpct = bias(now["ce_chg"], now["pe_chg"])
+    out = {"bias": b, "diff_pct": dpct, "signal": None, "win": win, "blocked": ""}
+    past = None
+    for r in same_set(rows)[:-1]:
+        if mins(r["time"], now["time"]) >= win:
+            past = r
+    if past is None:
+        return out
+    d_ce, d_pe, d_s = now["ce_chg"] - past["ce_chg"], now["pe_chg"] - past["pe_chg"], now["spot"] - past["spot"]
+    min_flow = (now["ce_oi"] + now["pe_oi"]) * cfg(e, "OITR_MIN_FLOW", 0.5) / 100
+    ratio = cfg(e, "OITR_RATIO", 2)
+    out.update(d_ce=d_ce, d_pe=d_pe, d_spot=d_s)
+    bull = d_pe - d_ce >= min_flow and (d_ce <= 0 or d_pe >= ratio * d_ce)
+    bear = d_ce - d_pe >= min_flow and (d_pe <= 0 or d_ce >= ratio * d_pe)
+    side = "CE" if bull else "PE" if bear else None
+    out["dir"] = side
+    if side:
+        if (side == "CE") != (d_s > 0) or abs(d_s) < now["spot"] * 0.0003:
+            out["blocked"] = "index not following"
+        elif not prem_ok(side, now["ce_prem"] - past["ce_prem"], now["pe_prem"] - past["pe_prem"]):
+            out["blocked"] = "premiums not agreeing"
+        else:
+            out["signal"] = side
+            window = [r["spot"] for r in rows if r["time"] >= past["time"]]
+            out["swing"] = min(window) if side == "CE" else max(window)
     return out
+
+
+def flow_text(f: dict) -> str:
+    if "d_ce" not in f:
+        return "15-min flow: building history"
+    return f"last {f['win']} min: calls {lakh(f['d_ce'])} · puts {lakh(f['d_pe'])} lots · index {f['d_spot']:+.1f}"
 
 
 def jump_text(j: dict) -> str:
@@ -281,261 +284,539 @@ def jump_text(j: dict) -> str:
             f"puts {lakh(j['dpe'])} · volume {j['vx']:.1f}× avg · index {j['ds']:+.1f}")
 
 
-def flow_text(d: dict) -> str:
-    if "d_ce" not in d:
-        return "flow: building history"
-    return (f"last {d['win']} min: calls {lakh(d['d_ce'])} · puts {lakh(d['d_pe'])} lots · "
-            f"index {d['d_spot']:+.1f}")
+def move_type(side: str, dce: float, dpe: float) -> str:
+    """Which side drove the move."""
+    if side == "CE":
+        return "PUT WRITING" if dpe >= -dce else "CALL SHORT COVERING"
+    return "CALL WRITING" if dce >= -dpe else "PUT UNWINDING"
 
 
-def suggestion(d: dict, rows: list[dict]) -> str:
-    """One plain line from the last scans."""
-    now = rows[-1]
-    prev = rows[-2] if len(rows) > 1 else None
+def futures_state(rows: list[dict]) -> str:
+    same = [r for r in rows if r.get("fut")]
+    if len(same) < 2:
+        return ""
+    now = same[-1]
+    past = next((r for r in reversed(same[:-1]) if mins(r["time"], now["time"]) >= 5), same[0])
+    dp, doi = now["fut"] - past["fut"], now["fut_oi"] - past["fut_oi"]
+    if abs(doi) < now["fut_oi"] * 0.0005:
+        return f"futures {dp:+.1f}, OI flat"
+    if dp >= 0:
+        return "futures LONG BUILDUP" if doi > 0 else "futures SHORT COVERING"
+    return "futures SHORT BUILDUP" if doi > 0 else "futures LONG UNWINDING"
+
+
+def where(per: dict, prev_per: dict, side: str, center: float, step: float, spot: float) -> tuple[str, float]:
+    """The strike with the biggest change this minute on the side that drove the move; returns text, distance."""
+    t = "PE" if side == "CE" else "CE"                     # CE alert is driven by puts (written) or calls (covered)
+    best = None
+    for (k, tt), v in per.items():
+        if (k, tt) in prev_per:
+            c = v["oi"] - prev_per[(k, tt)]
+            score = c if tt == t else -c
+            if best is None or score > best[0]:
+                best = (score, k, tt, c)
+    if not best:
+        return "", 0.0
+    _, k, tt, c = best
+    atm = min((kk for kk, _ in per), key=lambda x: abs(x - spot))
+    d = abs(k - atm) / step if step else 0
+    pos = "ATM" if d < 1 else f"{d:.0f} strike{'s' if d >= 2 else ''} {'above' if k > atm else 'below'}"
+    return f"at {k:g} {tt} ({lakh(c)} lots, {pos})", d
+
+
+def suggest(side: str, kind: str, mtype: str, fut: str, tag: str, dist: float) -> str:
     tips = []
-    if prev:
-        p_now = now["pe_chg"] / now["ce_chg"] if now["ce_chg"] > 0 else None
-        p_prev = prev["pe_chg"] / prev["ce_chg"] if prev["ce_chg"] > 0 else None
-        if p_now is not None and p_prev is not None and abs(p_now - p_prev) >= 0.02:
-            tips.append(f"COI PCR {p_prev:.2f} → {p_now:.2f} ({'puts gaining' if p_now > p_prev else 'calls gaining'})")
-    sig = d.get("signal")
-    if sig == "CE":
-        tips.append("put writers are building a floor and the index is rising — CE buy is with the flow"
-                    if d["strength"] != "COUNTER-TREND" else
-                    "day is still call-heavy: this is a bounce — small size, book quickly near resistance")
-    elif sig == "PE":
-        tips.append("call writers are adding and the index is falling — PE buy is with the flow"
-                    if d["strength"] != "COUNTER-TREND" else
-                    "day is still put-heavy: this is a dip — small size, book quickly near support")
-    elif d.get("unconfirmed"):
-        tips.append(f"OI flow favours {d['unconfirmed']} but price is not following yet — wait for the index "
-                    f"to move {'up' if d['unconfirmed'] == 'CE' else 'down'}")
-    elif d["bias"] == "NEUTRAL":
-        tips.append("both sides writing about equally — range day, no buy")
+    tips.append({"STRONG": "flow and day agree — normal size",
+                 "EARLY": "15-min flow not confirmed yet — half size, add if the gap keeps moving",
+                 "AGAINST DAY": "against the day's writing — small size, book fast"}.get(tag, ""))
+    if "WRITING" in mtype:
+        tips.append("writers building a " + ("floor" if side == "CE" else "ceiling") + " — can hold for the target")
     else:
-        tips.append(f"day is {d['bias']} but the last {d['win']} min show no fresh flow — no new entry, "
-                    f"hold existing {'PE' if d['bias'] == 'BEARISH' else 'CE'} only")
-    return " · ".join(tips)
+        tips.append("short covering / unwinding — fast move, book 20–25% quickly")
+    want_long = side == "CE"
+    if fut:
+        if ("LONG BUILDUP" in fut or "SHORT COVERING" in fut) == want_long and "flat" not in fut:
+            tips.append("futures agree")
+        elif "flat" not in fut:
+            tips.append("futures disagree — smaller size")
+    if dist >= 3:
+        tips.append("the change is far from ATM — weaker")
+    return " · ".join(t for t in tips if t)
 
+
+# ───────────────────────── engine (shared by live and replay) ─────────────────────────
+
+class Engine:
+    """One minute of one index → events (alerts / exits). State lives in `st` (saved between runs)."""
+
+    def __init__(self, name: str, e: dict, st: dict, log: list, step: float, is_expiry_day: bool):
+        self.name, self.e, self.st, self.log, self.step, self.expiry_day = name, e, st, log, step, is_expiry_day
+        st.setdefault("open", {})
+
+    def window_ok(self, hm: str) -> str:
+        frm = (self.e.get("OITR_FROM") or "0930").replace(":", "")
+        until = (self.e.get("OITR_EXPIRY_UNTIL") or "1430") if self.expiry_day else (self.e.get("OITR_UNTIL") or "1500")
+        h = hm.replace(":", "")
+        if h < frm:
+            return "before " + frm
+        if h > until.replace(":", ""):
+            return ("expiry day after " if self.expiry_day else "after ") + until
+        return ""
+
+    def run(self, rows: list[dict], per: dict, prev_per: dict, price, price_now) -> tuple[list, dict, dict]:
+        """price(side, spot) → (label, ts, token, ex, premium); price_now(trade) → premium now."""
+        e, st, now = self.e, self.st, rows[-1]
+        hm, spot = now["time"], now["spot"]
+        j, f = jump(rows, e), flow(rows, e)
+        res, sup = walls(per, spot)
+        fut = futures_state(rows)
+        events = []
+
+        # exits first
+        for side, tr in list(st["open"].items()):
+            why, icon = "", ""
+            if (side == "CE" and spot <= tr["stop"]) or (side == "PE" and spot >= tr["stop"]):
+                why, icon = f"index broke the stop {tr['stop']:.0f}", "❌ STOP"
+            elif tr.get("target") and ((side == "CE" and spot >= tr["target"]) or (side == "PE" and spot <= tr["target"])):
+                why, icon = f"index reached the wall {tr['target']:g}", "🎯 TARGET"
+            elif j and j["big"] and j["dir"] != side:
+                why, icon = f"OI reversed — {jump_text(j)}", "🚪 EXIT"
+            elif f.get("signal") and f["signal"] != side:
+                why, icon = f"15-min flow turned — {flow_text(f)}", "🚪 EXIT"
+            elif hm >= EXIT_AT:
+                why, icon = "15:15 — day end", "⏰ EXIT"
+            p_now = 0.0
+            if not why:
+                p_now = price_now(tr)
+                if tr["prem"] and p_now and p_now <= tr["prem"] * 0.75:
+                    why, icon = "premium −25%", "❌ STOP"
+            if why:
+                p_now = round(p_now or price_now(tr), 2)
+                pnl = (p_now / tr["prem"] - 1) * 100 if tr["prem"] and p_now else 0.0
+                events.append({"kind": "exit", "title": f"{icon} {self.name} {side} — {pnl:+.0f}%",
+                               "lines": [f"{icon} {side} — {self.name} {tr['opt']}",
+                                         f"entry {tr['time']} ₹{tr['prem']:g} → now ₹{p_now:g} ({pnl:+.0f}%)",
+                                         f"why: {why}", f"index {spot:.1f} (entry {tr['spot']:.1f})",
+                                         "alert only — no order placed"]})
+                for L in self.log:
+                    if L["index"] == self.name and L["time"] == tr["time"] and L["side"] == side and not L.get("exit"):
+                        L.update(exit=hm, exit_prem=p_now, exit_pnl=round(pnl, 1), exit_why=icon)
+                del st["open"][side]
+
+        # new alerts
+        cand = []
+        if j and j["signal"]:
+            cand.append(("JUMP", j["signal"], j))
+        if f.get("signal"):
+            cand.append(("FLOW", f["signal"], f))
+        blocked_note = (j or {}).get("blocked") or f.get("blocked")
+        for kind, side, src in cand:
+            why_not = self.window_ok(hm)
+            if not why_not and side in st["open"]:
+                why_not = f"{side} already open"
+            cool = cfg(e, "OITR_JUMP_COOLDOWN", 10) if kind == "JUMP" else cfg(e, "OITR_COOLDOWN", 45)
+            last = st.get(f"last_{kind}_{side}")
+            if not why_not and last and mins(last, hm) < cool:
+                why_not = "cooldown"
+            wall = res if side == "CE" else sup
+            if not why_not and wall and abs(wall - spot) / spot * 100 < cfg(e, "OITR_WALL_PCT", 0.15):
+                why_not = f"at the {'resistance' if side == 'CE' else 'support'} wall {wall:g}"
+            if why_not:
+                if why_not not in ("cooldown",) and not why_not.endswith("already open"):
+                    print(f"  {self.name} {kind} {side} skipped: {why_not}")
+                continue
+            if kind == "JUMP":
+                dce, dpe = src["dce"], src["dpe"]
+            else:
+                dce, dpe = src["d_ce"], src["d_pe"]
+            mtype = move_type(side, dce, dpe)
+            loc, dist = where(per, prev_per, side, now["atm"], self.step, spot) if kind == "JUMP" else ("", 0.0)
+            day_ok = f["bias"] == ("BULLISH" if side == "CE" else "BEARISH")
+            flow_ok = kind == "FLOW" or f.get("dir") == side or \
+                ("d_pe" in f and (f["d_pe"] - f["d_ce"] > 0) == (side == "CE"))
+            tag = "STRONG" if flow_ok and day_ok else "AGAINST DAY" if f["bias"] != "NEUTRAL" and not day_ok \
+                else "EARLY"
+            opt, ts, tok, ex, prem = price(side, spot)
+            target = res if side == "CE" else sup
+            gap_ = spot * cfg(e, "OITR_STOP_PCT", 0.1) / 100          # stop at least this far, so noise does not hit it
+            sw = src.get("swing") or spot
+            stop = min(sw, spot - gap_) if side == "CE" else max(sw, spot + gap_)
+            prem = round(prem, 2)
+            icon = "⚡" if kind == "JUMP" else ("🟢" if side == "CE" else "🔴")
+            lines = [f"{icon} BUY {side} — {self.name} {opt} @ ₹{prem:g}  [{tag}]",
+                     f"type: {mtype}" + (f" {loc}" if loc else "") + (f" · {fut}" if fut else ""),
+                     f"why: {jump_text(src) if kind == 'JUMP' else flow_text(src)}",
+                     (f"15-min: {flow_text(f)}" if kind == "JUMP" else
+                      f"day: {f['bias']} · CE chg {lakh(now['ce_chg'])} · PE chg {lakh(now['pe_chg'])} lots · "
+                      f"COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])}"),
+                     f"stop: index {'below' if side == 'CE' else 'above'} {stop:.0f}"
+                     + (f" · premium ₹{prem * 0.75:.1f} (−25%)" if prem else ""),
+                     f"target: {'resistance' if side == 'CE' else 'support'} {target:g}" if target
+                     else "target: +30% on the premium",
+                     f"suggestion: {suggest(side, kind, mtype, fut, tag, dist)}",
+                     "alert only — no order placed"]
+            if kind == "JUMP":
+                lines.insert(4, f"day: {f['bias']} · CE chg {lakh(now['ce_chg'])} · PE chg {lakh(now['pe_chg'])} "
+                                f"lots · COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])}")
+            # an opposite open alert is closed by this one
+            other = "PE" if side == "CE" else "CE"
+            if other in st["open"]:
+                tr = st["open"].pop(other)
+                p_now = round(price_now(tr), 2)
+                pnl = (p_now / tr["prem"] - 1) * 100 if tr["prem"] and p_now else 0.0
+                events.append({"kind": "exit", "title": f"🔄 {self.name} {other} — {pnl:+.0f}%",
+                               "lines": [f"🔄 EXIT {other} — {self.name} {tr['opt']}",
+                                         f"entry {tr['time']} ₹{tr['prem']:g} → now ₹{p_now:g} ({pnl:+.0f}%)",
+                                         f"why: reversal — new BUY {side} alert", "alert only — no order placed"]})
+                for L in self.log:
+                    if L["index"] == self.name and L["time"] == tr["time"] and L["side"] == other and not L.get("exit"):
+                        L.update(exit=hm, exit_prem=p_now, exit_pnl=round(pnl, 1), exit_why="🔄 reversal")
+            st["open"][side] = {"time": hm, "spot": spot, "stop": stop, "target": target, "opt": opt, "ts": ts,
+                                "token": tok, "ex": ex, "prem": prem}
+            st[f"last_{kind}_{side}"] = hm
+            self.log.append({"index": self.name, "time": hm, "kind": kind, "side": side, "tag": tag, "type": mtype,
+                             "opt": opt, "ts": ts, "token": tok, "ex": ex, "prem": prem, "spot": spot})
+            events.append({"kind": "alert", "alert": kind, "side": side, "tag": tag,
+                           "title": f"{icon} {self.name} BUY {side} — {'OI jump' if kind == 'JUMP' else '15-min OI flow'}",
+                           "lines": lines})
+            break                                        # one alert per index per minute
+        info = {"j": j, "f": f, "res": res, "sup": sup, "fut": fut, "blocked": blocked_note}
+        return events, info, st
+
+
+def summary_line(name: str, now: dict, info: dict) -> str:
+    f = info["f"]
+    return (f"{name} {now['spot']:.1f} · {f['bias']} (diff {f['diff_pct']:+.0f}%) · CE chg {lakh(now['ce_chg'])} · "
+            f"PE chg {lakh(now['pe_chg'])} lots · COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])} · "
+            f"PCR {now['pe_oi'] / max(now['ce_oi'], 1):.2f} · Vol PCR {now['pe_vol'] / max(now['ce_vol'], 1):.2f}")
+
+
+def star_both(all_events: dict, infos: dict) -> None:
+    """⭐ when the other index has a big jump the same way in the same minute."""
+    for n, evs in all_events.items():
+        for ev in evs:
+            if ev["kind"] == "alert" and ev["alert"] == "JUMP":
+                others = [m for m, inf in infos.items() if m != n and inf["j"] and inf["j"]["big"]
+                          and inf["j"]["dir"] == ev["side"]]
+                if others:
+                    ev["title"] = "⭐ " + ev["title"]
+                    ev["lines"].insert(1, f"⭐ BOTH INDEXES — {', '.join(others)} jumped the same way this minute")
+
+
+def scorecard(kite: KiteConnect, log: list, day: datetime.date, minute_data=None) -> tuple[str, list]:
+    """Best move 15 / 30 min after each alert, and its exit result."""
+    lines, rows = [], []
+    for L in log:
+        try:
+            if minute_data is not None:
+                bars = minute_data(L)
+            else:
+                t0 = datetime.datetime.combine(day, datetime.datetime.strptime(L["time"], "%H:%M").time())
+                c = kite.historical_data(L["token"], t0, datetime.datetime.combine(day, datetime.time(15, 30)), "minute")
+                bars = [(x["date"].strftime("%H:%M"), x["high"], x["low"], x["close"]) for x in c]
+                time.sleep(0.35)
+        except Exception as ex:
+            print(f"scorecard {L['opt']}: {ex}")
+            bars = []
+        p = L["prem"] or (bars[0][3] if bars else 0)
+        def best(m):
+            hs = [h for t, h, _, _ in bars if 0 < mins(L["time"], t) <= m]
+            return (max(hs) / p - 1) * 100 if hs and p else 0.0
+        b15, b30 = best(15), best(30)
+        res = f"{L.get('exit_why', 'open')} {L.get('exit_pnl', 0):+.0f}%" if L.get("exit") else "open"
+        lines.append(f"{L['time']} {L['index']} {L['kind']} {L['side']} [{L['tag']}] ₹{p:g} · best 15m {b15:+.0f}% · "
+                     f"30m {b30:+.0f}% · {res}")
+        rows.append({**{k: L.get(k) for k in ("time", "index", "kind", "side", "tag", "type", "opt", "prem", "exit",
+                                               "exit_prem", "exit_pnl", "exit_why")},
+                     "best15_pct": round(b15, 1), "best30_pct": round(b30, 1)})
+    won = sum(1 for r in rows if (r["exit_pnl"] or 0) > 0)
+    head = f"{len(rows)} alerts · {won} closed in profit · avg best-30m {sum(r['best30_pct'] for r in rows) / max(len(rows), 1):+.0f}%"
+    return head + "\n" + "\n".join(lines), rows
+
+
+# ───────────────────────── live ─────────────────────────
+
+def live(a, e: dict) -> None:
+    topic = e.get("OITR_TOPIC") or "oi-change-alert-index"
+    now = datetime.datetime.now(IST).replace(tzinfo=None)
+    today, hm = now.date(), now.strftime("%H:%M")
+    if not a.force and (now.weekday() >= 5 or not RUN_FROM <= now.time() <= RUN_TO):
+        return
+    names = names_of(e)
+    kite = kite_of(e)
+    day = DATA / str(today)
+    day.mkdir(parents=True, exist_ok=True)
+    base_p, state_p = day / "base.json", day / "state.json"
+    base_s = json.loads(base_p.read_text()) if base_p.exists() else {}
+    state = json.loads(state_p.read_text()) if state_p.exists() else {}
+    log = state.setdefault("_log", [])
+    instr = instruments(kite, today, names)
+    spots = kite.quote([INDEX[n][1] for n in names])
+    if not a.force:
+        lt = [v.get("last_trade_time") or v.get("timestamp") for v in spots.values()]
+        if lt and all(hasattr(t, "date") and t.date() < today for t in lt):
+            print(f"[{hm}] market closed today")
+            return
+    all_events, infos, nows = {}, {}, {}
+    for name in names:
+        try:
+            ex = INDEX[name][0]
+            exps = sorted(instr.get(name, {}))
+            expiry = exps[0]
+            buy_exp = exps[1] if expiry == str(today) and len(exps) > 1 else expiry
+            spot = float(spots[INDEX[name][1]]["last_price"])
+            legs = instr[name][expiry]
+            strikes = sorted({l["strike"] for l in legs})
+            step = min(b - a_ for a_, b in zip(strikes, strikes[1:])) if len(strikes) > 1 else 50
+            st = state.setdefault(name, {})
+            atm = min(strikes, key=lambda k: abs(k - spot))
+            c = st.get("center")
+            if c not in strikes or st.get("center_exp") != expiry or abs(strikes.index(c) - strikes.index(atm)) > 3:
+                st.update(center=atm, center_exp=expiry)
+            i, n = strikes.index(st["center"]), int(cfg(e, "OITR_STRIKES", 5))
+            pick = set(strikes[max(0, i - n): i + n + 1])
+            sel = [l for l in legs if l["strike"] in pick]
+            fut = instr["_fut"].get(name)
+            keys = [f"{ex}:{l['ts']}" for l in sel] + ([f"{fut['ex']}:{fut['ts']}"] if fut else [])
+            q = kite.quote(keys)
+            lot = sel[0]["lot"]
+            for l in sel:
+                if l["ts"] not in base_s:
+                    try:
+                        base_s[l["ts"]] = prev_oi(kite, l["token"], today)
+                    except Exception as ex_:
+                        print(f"{l['ts']}: base OI n/a ({ex_})")
+                    time.sleep(0.35)
+            per, base = {}, {}
+            for l in sel:
+                d = q.get(f"{ex}:{l['ts']}")
+                if not d or l["ts"] not in base_s:
+                    continue
+                key = (l["strike"], l["type"])
+                per[key] = {"oi": float(d.get("oi") or 0) / lot, "vol": float(d.get("volume") or 0) / lot,
+                            "ltp": float(d.get("last_price") or 0)}
+                base[key] = float(base_s[l["ts"]]) / lot
+            fq = q.get(f"{fut['ex']}:{fut['ts']}", {}) if fut else {}
+            row = build_row(hm, spot, per, base, st["center"], step, expiry,
+                            float(fq.get("last_price") or 0), float(fq.get("oi") or 0) / lot)
+            p = day / f"{name}.csv"
+            rows = []
+            if p.exists():
+                with p.open() as fh:
+                    rows = [{k: (v if k in ("time", "expiry") else float(v or 0)) for k, v in r.items()}
+                            for r in csv.DictReader(fh)]
+            rows = [r for r in rows if r["time"] != hm] + [row]
+            if not a.dry_run:
+                new = not p.exists()
+                with p.open("a", newline="") as fh:
+                    w = csv.DictWriter(fh, fieldnames=FIELDS)
+                    if new:
+                        w.writeheader()
+                    w.writerow({k: (round(v, 2) if isinstance(v, float) else v) for k, v in row.items()})
+            prev_per = {(float(k.split("|")[0]), k.split("|")[1]): v for k, v in st.get("per", {}).items()}
+            st["per"] = {f"{k:g}|{t}": v["oi"] for (k, t), v in per.items()}
+
+            def price(side, spot_, _name=name, _buy=buy_exp, _ex=ex):
+                buy = [l for l in instr[_name][_buy] if l["type"] == side]
+                bk = min({l["strike"] for l in buy}, key=lambda x: abs(x - spot_))
+                lg = next(l for l in buy if l["strike"] == bk)
+                try:
+                    qq = kite.quote([f"{_ex}:{lg['ts']}"])[f"{_ex}:{lg['ts']}"]
+                    pr = float(((qq.get("depth") or {}).get("sell") or [{}])[0].get("price") or qq["last_price"])
+                except Exception:
+                    pr = 0.0
+                return f"{bk:g} {side} ({_buy})", lg["ts"], lg["token"], _ex, pr
+
+            def price_now(tr):
+                try:
+                    return float(kite.ltp([f"{tr['ex']}:{tr['ts']}"])[f"{tr['ex']}:{tr['ts']}"]["last_price"])
+                except Exception:
+                    return 0.0
+
+            eng = Engine(name, e, st, log, step, expiry == str(today))
+            evs, info, _ = eng.run(rows, per, prev_per, price, price_now)
+            all_events[name], infos[name], nows[name] = evs, info, row
+            j = info["j"]
+            print(f"[{hm}] {summary_line(name, row, info)} · {info['fut']}"
+                  + (f" · {jump_text(j)}" if j else "") + f" · {flow_text(info['f'])}"
+                  + (f" · blocked: {info['blocked']}" if info["blocked"] else ""))
+        except Exception as ex_:
+            print(f"[{hm}] {name}: scan failed — {ex_!r}")
+    star_both(all_events, infos)
+    for name, evs in all_events.items():
+        for ev in evs:
+            print("\n".join(ev["lines"]))
+            if not a.dry_run:
+                push(topic, ev["title"], "\n".join(ev["lines"]))
+    every = cfg(e, "OITR_SUMMARY_MIN", 60)
+    for name, info in infos.items():
+        st = state[name]
+        if every and not a.dry_run and "09:30" <= hm <= "15:00" and \
+                (not st.get("summary_at") or mins(st["summary_at"], hm) >= every):
+            body = summary_line(name, nows[name], info) + "\n" + flow_text(info["f"])
+            if info["fut"]:
+                body += "\n" + info["fut"]
+            if info["res"] and info["sup"]:
+                body += f"\nresistance {info['res']:g} · support {info['sup']:g}"
+            if st.get("open"):
+                body += "\nopen: " + ", ".join(f"{s} {t['opt']} from {t['time']}" for s, t in st["open"].items())
+            push(topic, f"{name} OI trend {hm}", body, "default")
+            st["summary_at"] = hm
+    if hm >= "15:25" and not state.get("_eod") and log and not a.dry_run:
+        text, rows_ = scorecard(kite, log, today)
+        push(topic, f"OI trend scorecard {today}", text, "default")
+        write_csv(day / "scorecard.csv", rows_)
+        state["_eod"] = True
+    if not a.dry_run:
+        base_p.write_text(json.dumps(base_s))
+        state_p.write_text(json.dumps(state))
+
+
+def write_csv(p: pathlib.Path, rows: list[dict]) -> None:
+    if rows:
+        with p.open("w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+
+
+# ───────────────────────── replay ─────────────────────────
 
 def replay(e: dict, day_s: str) -> None:
-    """Rebuild a past day minute by minute from Kite minute candles with OI (only contracts still listed,
-    i.e. not yet expired) and print the alerts the bot would have sent. No push, no files."""
+    """Rerun a past day minute by minute from Kite minute candles with OI, with the live rules (jump, flow,
+    filters, exits, scorecard). Only contracts still listed (not expired) can be replayed. Prints only."""
     day = datetime.date.fromisoformat(day_s)
-    kite = KiteConnect(e.get("KITE_API_KEY", ""))
-    kite.set_access_token(e.get("KITE_ACCESS_TOKEN", ""))
-    names = [x.strip().upper() for x in (e.get("OITR_SYMBOLS") or "NIFTY,SENSEX").split(",")
-             if x.strip().upper() in INDEX]
-    n = int(e.get("OITR_STRIKES") or 5)
+    kite, names = kite_of(e), names_of(e)
     t0, t1 = datetime.datetime.combine(day, datetime.time(9, 15)), datetime.datetime.combine(day, datetime.time(15, 30))
-    spot_tok = {"NIFTY": 256265, "BANKNIFTY": 260105, "SENSEX": 265}
     instr = instruments(kite, datetime.date.today(), names)
+    n = int(cfg(e, "OITR_STRIKES", 5))
+    data = {}
     for name in names:
         exps = [x for x in sorted(instr.get(name, {})) if x >= day_s]
         if not exps:
             print(f"{name}: that day's expiry is no longer listed — pick a day of a live expiry")
             continue
         expiry = exps[0]
-        spot = {c["date"].strftime("%H:%M"): c["close"]
-                for c in kite.historical_data(spot_tok[name], t0, t1, "minute")}
-        first = next(iter(spot.values()))
+        spot = {c["date"].strftime("%H:%M"): c["close"] for c in kite.historical_data(INDEX[name][2], t0, t1, "minute")}
+        if not spot:
+            print(f"{name}: no index data for {day}")
+            continue
         legs = instr[name][expiry]
         strikes = sorted({l["strike"] for l in legs})
-        atm = min(strikes, key=lambda k: abs(k - first))
-        i = strikes.index(atm)
+        step = min(b - a for a, b in zip(strikes, strikes[1:]))
+        center = min(strikes, key=lambda k: abs(k - next(iter(spot.values()))))
+        i = strikes.index(center)
         pick = set(strikes[max(0, i - n): i + n + 1])
-        oi: dict = {}
-        base = {}
+        lot = legs[0]["lot"]
+        opt, base = {}, {}
+        print(f"{name}: loading {2 * len(pick)} contracts…")
         for l in legs:
             if l["strike"] not in pick:
                 continue
-            base[l["ts"]] = prev_oi(kite, l["token"], day) or 0.0
-            oi[l["ts"]] = ({c["date"].strftime("%H:%M"): (c["oi"], c["volume"])
-                            for c in kite.historical_data(l["token"], t0, t1, "minute", oi=True)}, l)
+            key = (l["strike"], l["type"])
+            base[key] = prev_oi(kite, l["token"], day) / lot
+            opt[key] = ({c["date"].strftime("%H:%M"): c for c in
+                         kite.historical_data(l["token"], t0, t1, "minute", oi=True)}, l)
             time.sleep(0.35)
-        rows, last, at, jl, jat = [], None, None, None, None
-        lot = legs[0]["lot"]
-        cool = int(e.get("OITR_COOLDOWN") or 45)
-        from_hm = (e.get("OITR_FROM") or "0930").replace(":", "")
-        until_hm = (e.get("OITR_UNTIL") or "1500").replace(":", "")
-        cum = {}
-        print(f"{name} {day} expiry {expiry} strikes {min(pick):g}–{max(pick):g}")
-        for hm in sorted(spot):
-            agg = {"CE": [0.0, 0.0, 0.0], "PE": [0.0, 0.0, 0.0]}
-            for ts, (m, l) in oi.items():
-                if hm in m:
-                    cum.setdefault(ts, [0.0, 0.0])
-                    cum[ts][0] = m[hm][0]
-                    cum[ts][1] += m[hm][1]
-                if ts in cum:
-                    a = agg[l["type"]]
-                    a[0] += (cum[ts][0] - base[ts]) / lot
-                    a[1] += cum[ts][0] / lot
-                    a[2] += cum[ts][1] / lot
-            if not agg["CE"][1]:
+        fut = instr["_fut"].get(name)
+        fbars = {}
+        if fut:
+            fbars = {c["date"].strftime("%H:%M"): c for c in kite.historical_data(fut["token"], t0, t1, "minute", oi=True)}
+        data[name] = dict(expiry=expiry, spot=spot, step=step, center=center, lot=lot, opt=opt, base=base,
+                          fbars=fbars, rows=[], cum={}, prev_per={})
+    if not data:
+        return
+    state, log, all_lines = {}, [], []
+    engines = {nm: Engine(nm, e, state.setdefault(nm, {}), log, d["step"], d["expiry"] == day_s)
+               for nm, d in data.items()}
+    for nm, d in data.items():
+        print(f"{nm} {day} expiry {d['expiry']} strikes {min(k for k, _ in d['opt']):g}–{max(k for k, _ in d['opt']):g}")
+    minutes = sorted(set().union(*[d["spot"].keys() for d in data.values()]))
+    last_fut = {nm: (0.0, 0.0) for nm in data}
+    for hm in minutes:
+        all_events, infos = {}, {}
+        for nm, d in data.items():
+            if hm not in d["spot"]:
                 continue
-            rows.append({"time": hm, "spot": spot[hm], "ce_chg": agg["CE"][0], "pe_chg": agg["PE"][0],
-                         "ce_oi": agg["CE"][1], "pe_oi": agg["PE"][1], "ce_vol": agg["CE"][2],
-                         "pe_vol": agg["PE"][2], "atm": atm, "expiry": expiry})
-            d = decide(rows, e)
-            j = jump(rows, e)
-            if j and j["signal"] and from_hm <= hm.replace(":", "") <= until_hm and \
-                    (j["signal"] != jl or (datetime.datetime.strptime(hm, "%H:%M") -
-                                           datetime.datetime.strptime(jat, "%H:%M")).seconds // 60 >= 10):
-                print(f"  {hm} ⚡ BUY {j['signal']} spot {spot[hm]:.1f} · {jump_text(j)} · day {d['bias']}")
-                jl, jat = j["signal"], hm
-            sig = d["signal"]
-            mins = (datetime.datetime.strptime(hm, "%H:%M") - datetime.datetime.strptime(at, "%H:%M")).seconds // 60 \
-                if at else 999
-            if sig and from_hm <= hm.replace(":", "") <= until_hm and (sig != last or mins >= cool):
-                print(f"  {hm} BUY {sig} [{d['strength']}] spot {spot[hm]:.1f} · {flow_text(d)} · "
-                      f"day {d['bias']} {d['diff_pct']:+.0f}% · stop {d['swing']:.0f}")
-                last, at = sig, hm
-        fut = list(spot.items())
-        print(f"  close {fut[-1][1]:.1f} · day high {max(spot.values()):.1f} low {min(spot.values()):.1f}")
-        if rows:
-            r = rows[-1]
-            print(f"  end of day: CE chg {lakh(r['ce_chg'])} PE chg {lakh(r['pe_chg'])} lots · "
-                  f"{bias(r['ce_chg'], r['pe_chg'])[0]}")
+            per = {}
+            for key, (m, l) in d["opt"].items():
+                c = d["cum"].setdefault(key, {"oi": None, "vol": 0.0, "ltp": 0.0})
+                if hm in m:
+                    c["oi"] = m[hm]["oi"] / d["lot"]
+                    c["vol"] += m[hm]["volume"] / d["lot"]
+                    c["ltp"] = m[hm]["close"]
+                if c["oi"] is not None:
+                    per[key] = dict(c)
+            if not per:
+                continue
+            if hm in d["fbars"]:
+                last_fut[nm] = (d["fbars"][hm]["close"], d["fbars"][hm]["oi"] / d["lot"])
+            row = build_row(hm, d["spot"][hm], per, d["base"], d["center"], d["step"], d["expiry"], *last_fut[nm])
+            d["rows"].append(row)
+
+            def price(side, spot_, _d=d, _hm=hm):
+                k = min({kk for kk, t in _d["opt"] if t == side}, key=lambda x: abs(x - spot_))
+                return (f"{k:g} {side} ({_d['expiry']})", _d["opt"][(k, side)][1]["ts"], 0, "",
+                        _d["cum"][(k, side)]["ltp"])
+
+            def price_now(tr, _d=d):
+                for (k, t), (m, l) in _d["opt"].items():
+                    if l["ts"] == tr["ts"]:
+                        return _d["cum"][(k, t)]["ltp"]
+                return 0.0
+
+            evs, info, _ = engines[nm].run(d["rows"], per, d["prev_per"], price, price_now)
+            d["prev_per"] = {k: v["oi"] for k, v in per.items()}
+            all_events[nm], infos[nm] = evs, info
+        star_both(all_events, infos)
+        for nm, evs in all_events.items():
+            for ev in evs:
+                txt = f"{hm} {ev['title']}\n    " + "\n    ".join(ev["lines"][1:-1])
+                print(txt)
+                all_lines.append(txt)
+
+    def bars_of(L):
+        for d in data.values():
+            for (k, t), (m, l) in d["opt"].items():
+                if l["ts"] == L["ts"]:
+                    return [(hm, c["high"], c["low"], c["close"]) for hm, c in sorted(m.items()) if hm >= L["time"]]
+        return []
+    for nm, d in data.items():
+        if d["rows"]:
+            r = d["rows"][-1]
+            print(f"{nm} close {r['spot']:.1f} · day high {max(d['spot'].values()):.1f} low {min(d['spot'].values()):.1f}"
+                  f" · end CE chg {lakh(r['ce_chg'])} PE chg {lakh(r['pe_chg'])} lots · {bias(r['ce_chg'], r['pe_chg'])[0]}")
+    text, _ = scorecard(kite, log, day, minute_data=bars_of)
+    print("\nSCORECARD\n" + text)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--force", action="store_true", help="run outside market hours")
-    ap.add_argument("--dry-run", action="store_true", help="print only: no push, no state")
+    ap.add_argument("--dry-run", action="store_true", help="print only: no push, no files")
     ap.add_argument("--test-push", action="store_true")
-    ap.add_argument("--replay", metavar="YYYY-MM-DD", help="rerun a past day from Kite minute OI, print signals")
+    ap.add_argument("--replay", metavar="YYYY-MM-DD", help="rerun a past day from Kite minute OI, print alerts")
+    ap.add_argument("--scorecard", action="store_true", help="push today's scorecard now")
     a = ap.parse_args()
     e = env()
-    topic = e.get("OITR_TOPIC") or "oi-change-alert-index"
     if a.replay:
         replay(e, a.replay)
         return
     if a.test_push:
-        push(topic, "OI trend bot — test", "Test push from oi_trend_bot.py — alerts only, no orders.")
-        print("test push sent to", topic)
+        push(e.get("OITR_TOPIC") or "oi-change-alert-index", "OI trend bot — test",
+             "Test push from oi_trend_bot.py — alerts only, no orders.")
+        print("test push sent")
         return
-    now = datetime.datetime.now(IST).replace(tzinfo=None)
-    today = now.date()
-    if not a.force and (now.weekday() >= 5 or not RUN_FROM <= now.time() <= RUN_TO):
+    if a.scorecard:
+        today = datetime.datetime.now(IST).date()
+        sp = DATA / str(today) / "state.json"
+        log = json.loads(sp.read_text()).get("_log", []) if sp.exists() else []
+        text, rows = scorecard(kite_of(e), log, today)
+        print(text)
+        push(e.get("OITR_TOPIC") or "oi-change-alert-index", f"OI trend scorecard {today}", text, "default")
+        write_csv(DATA / str(today) / "scorecard.csv", rows)
         return
-    names = [x.strip().upper() for x in (e.get("OITR_SYMBOLS") or "NIFTY,SENSEX").split(",")
-             if x.strip().upper() in INDEX]
-    kite = KiteConnect(e.get("KITE_API_KEY", ""))
-    kite.set_access_token(e.get("KITE_ACCESS_TOKEN", ""))
-    spots = kite.quote([INDEX[n][1] for n in names])
-    traded = [v.get("last_trade_time") or v.get("timestamp") for v in spots.values()]
-    if not a.force and traded and all(t and t.date() < today for t in traded if hasattr(t, "date")):
-        print(f"[{now:%H:%M}] market closed today")
-        return
-    day = DATA / str(today)
-    day.mkdir(parents=True, exist_ok=True)
-    base_p, state_p = day / "base.json", day / "state.json"
-    base = json.loads(base_p.read_text()) if base_p.exists() else {}
-    state = json.loads(state_p.read_text()) if state_p.exists() else {}
-    instr = instruments(kite, today, names)
-    from_hm = (e.get("OITR_FROM") or "0930").replace(":", "")
-    until_hm = (e.get("OITR_UNTIL") or "1500").replace(":", "")
-    cool = int(e.get("OITR_COOLDOWN") or 45)
-    every = int(e.get("OITR_SUMMARY_MIN") or 60)
-    hm = now.strftime("%H%M")
-    for name in names:
-        try:
-            s = scan_index(kite, e, name, today, now, instr, base, spots, state.setdefault(name, {}))
-        except Exception as ex:
-            print(f"[{now:%H:%M}] {name}: scan failed — {ex}")
-            continue
-        if s is None:
-            continue
-        p = day / f"{name}.csv"
-        rows = load_rows(p)
-        if not a.dry_run and (not rows or rows[-1]["time"] != s["row"]["time"]):
-            new = not p.exists()
-            with p.open("a", newline="") as fh:
-                w = csv.DictWriter(fh, fieldnames=FIELDS)
-                if new:
-                    w.writeheader()
-                w.writerow({k: (round(v, 2) if isinstance(v, float) else v) for k, v in s["row"].items()})
-        rows = rows + [s["row"]] if (not rows or rows[-1]["time"] != s["row"]["time"]) else rows[:-1] + [s["row"]]
-        d = decide(rows, e)
-        r = s["row"]
-        res, sup = walls(s["per"], r["spot"])
-        head = (f"{name} {r['spot']:.1f} · {d['bias']} (diff {d['diff_pct']:+.0f}%) · CE chg {lakh(r['ce_chg'])} · "
-                f"PE chg {lakh(r['pe_chg'])} lots · COI PCR {coi_pcr(r['ce_chg'], r['pe_chg'])} · "
-                f"PCR {r['pe_oi'] / r['ce_oi']:.2f} · Vol PCR {r['pe_vol'] / max(r['ce_vol'], 1):.2f}")
-        print(f"[{now:%H:%M}] {head} · {flow_text(d)} · signal {d['signal'] or '-'}")
-        st = state.setdefault(name, {})
-        j = jump(rows, e)
-        if j:
-            print(f"[{now:%H:%M}] {name} {jump_text(j)} · jump {j['signal'] or '-'}")
-        if j and j["signal"] and from_hm <= hm <= until_hm:
-            js = j["signal"]
-            jmins = ((now - datetime.datetime.fromisoformat(st["jat"])).seconds // 60) if st.get("jat") else 999
-            if st.get("jlast") != js or jmins >= int(e.get("OITR_JUMP_COOLDOWN") or 10):
-                flow_ok = d.get("signal") == js or (d.get("d_pe", 0) - d.get("d_ce", 0) > 0) == (js == "CE")
-                day_ok = d["bias"] == ("BULLISH" if js == "CE" else "BEARISH")
-                tag = "STRONG" if flow_ok and day_ok else "AGAINST DAY" if d["bias"] != "NEUTRAL" and not day_ok \
-                    else "EARLY"
-                opt, prem = pick_option(kite, instr, name, s, js, r["spot"])
-                lines = [
-                    f"⚡ BUY {js} — {name} {opt} @ ₹{prem:g}  [{tag}]",
-                    f"why: {jump_text(j)}",
-                    f"15-min flow: {flow_text(d)} ({'agrees' if flow_ok else 'not yet'})",
-                    f"day: {d['bias']} · CE chg {lakh(r['ce_chg'])} · PE chg {lakh(r['pe_chg'])} lots · "
-                    f"COI PCR {coi_pcr(r['ce_chg'], r['pe_chg'])}",
-                    f"stop: index {'below' if js == 'CE' else 'above'} {j['swing']:.0f} (last 3-min "
-                    f"{'low' if js == 'CE' else 'high'})" + (f" · premium −20% ₹{prem * 0.8:.1f}" if prem else ""),
-                    (f"target: {'resistance' if js == 'CE' else 'support'} {(res if js == 'CE' else sup):g}"
-                     if (res if js == "CE" else sup) else "target: +25–30% on the premium"),
-                    "suggestion: " + ("flow and day agree — normal size" if tag == "STRONG" else
-                                      "against the day's writing — small size, book fast" if tag == "AGAINST DAY"
-                                      else "early: 15-min flow not confirmed yet — half size, add if the next "
-                                           "minutes keep the gap moving"),
-                    "alert only — no order placed",
-                ]
-                if a.dry_run:
-                    print("\n".join(lines))
-                else:
-                    push(topic, f"⚡ {name} BUY {js} — OI jump", "\n".join(lines))
-                    st.update(jlast=js, jat=now.isoformat())
-        sig = d["signal"]
-        if sig and from_hm <= hm <= until_hm:
-            last = st.get("last")
-            mins = ((now - datetime.datetime.fromisoformat(st["at"])).seconds // 60) if st.get("at") else 999
-            if last != sig or mins >= cool:
-                opt, prem = pick_option(kite, instr, name, s, sig, r["spot"])
-                stop_lvl = sup if sig == "CE" else res
-                tgt_lvl = res if sig == "CE" else sup
-                icon = "🟢" if sig == "CE" else "🔴"
-                lines = [
-                    f"{icon} BUY {sig} — {name} {opt} @ ₹{prem:g}  [{d['strength']}]",
-                    f"why: {flow_text(d)}",
-                    f"day: {d['bias']} · CE chg {lakh(r['ce_chg'])} · PE chg {lakh(r['pe_chg'])} lots · "
-                    f"COI PCR {coi_pcr(r['ce_chg'], r['pe_chg'])} · PCR {r['pe_oi'] / r['ce_oi']:.2f}",
-                    f"stop: index {'below' if sig == 'CE' else 'above'} {d['swing']:.0f} "
-                    f"(the last {d['win']} min {'low' if sig == 'CE' else 'high'})"
-                    + (f" · OI {'support' if sig == 'CE' else 'resistance'} {stop_lvl:g}" if stop_lvl else "")
-                    + (f" · premium −25% ₹{prem * 0.75:.1f}" if prem else ""),
-                    f"target: {'resistance' if sig == 'CE' else 'support'} {tgt_lvl:g}" if tgt_lvl else
-                    "target: +30–40% on the premium",
-                    f"suggestion: {suggestion(d, rows)}",
-                    "alert only — no order placed",
-                ]
-                if a.dry_run:
-                    print("\n".join(lines))
-                else:
-                    push(topic, f"{name} BUY {sig} — 15-min OI flow", "\n".join(lines))
-                    st.update(last=sig, at=now.isoformat())
-        if every and from_hm <= hm <= until_hm and not a.dry_run:
-            due = st.get("summary_at")
-            if not due or (now - datetime.datetime.fromisoformat(due)).seconds >= every * 60:
-                body = (f"{head}\n{flow_text(d)}\nresistance {res:g} · support {sup:g}\n"
-                        if res and sup else f"{head}\n{flow_text(d)}\n")
-                push(topic, f"{name} OI trend {now:%H:%M}", body + f"suggestion: {suggestion(d, rows)}", "default")
-                st["summary_at"] = now.isoformat()
-    if not a.dry_run:
-        base_p.write_text(json.dumps(base))
-        state_p.write_text(json.dumps(state))
+    live(a, e)
 
 
 if __name__ == "__main__":
