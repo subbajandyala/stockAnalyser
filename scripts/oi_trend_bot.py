@@ -1,8 +1,9 @@
 """
 Index OI-trend bot — NiftyTrader "Trending OI" style, every minute, ntfy alerts only. It NEVER places orders.
 
-Every scan, per index (OITR_SYMBOLS, default NIFTY,SENSEX), on ATM ± OITR_STRIKES (5) of the nearest expiry
-(one strike set for the day, re-centred only after a 3-strike move):
+Every scan, per index (OITR_SYMBOLS, default NIFTY,SENSEX), on ATM ± OITR_STRIKES (5), OI added up over the
+nearest OITR_EXPIRIES (2) expiries — on an expiry day the expiring one is dropped and the next 2 are used, since
+its OI swings as positions close (one strike set for the day, re-centred only after a 3-strike move):
   CE chg / PE chg   Σ (OI now − OI at yesterday's close) of those calls / puts, in lots
   gap               PE chg − CE chg  (NiftyTrader "Diff in OI"); its 1-minute move = "Chg. in Dir."
   weighted gap      the same with near-ATM strikes counted fully, 2–3 strikes away 0.6, further 0.3
@@ -31,7 +32,7 @@ Scorecard at 15:25: every alert, its best move in 15 / 30 min, the exit result �
 
 Settings (.env, all optional): OITR_TOPIC (oi-change-alert-index), OITR_SYMBOLS, OITR_STRIKES, OITR_WINDOW (15),
   OITR_MIN_FLOW, OITR_RATIO, OITR_COOLDOWN (45), OITR_JUMP_X, OITR_JUMP_VOL, OITR_JUMP_COOLDOWN (10),
-  OITR_SUMMARY_MIN (60), OITR_STOP_PCT (0.1, the stop's minimum distance), OITR_FROM (0930), OITR_UNTIL (1500), OITR_EXPIRY_UNTIL (1430), OITR_WALL_PCT (0.15)
+  OITR_EXPIRIES (2), OITR_SUMMARY_MIN (60), OITR_STOP_PCT (0.1, the stop's minimum distance), OITR_FROM (0930), OITR_UNTIL (1500), OITR_EXPIRY_UNTIL (1430), OITR_WALL_PCT (0.15)
 Data: data/oitrend/<date>/<SYM>.csv (one row a scan), base.json, state.json, scorecard.csv.
 
 Cron:  * * * * 1-5 cd /root/stockAnalyser && /root/venv/bin/python scripts/oi_trend_bot.py >> oi_trend.log 2>&1
@@ -120,9 +121,9 @@ def instruments(kite: KiteConnect, today: datetime.date, names: list[str]) -> di
     p = DATA / f"instr_{today}.json"
     if p.exists():
         d = json.loads(p.read_text())
-        if all(n in d for n in names) and "_fut" in d:
+        if all(n in d for n in names) and d.get("_v") == 2:
             return d
-    out: dict = {"_fut": {}}
+    out: dict = {"_fut": {}, "_v": 2}
     futs: dict = {}
     for ex in sorted({INDEX[n][0] for n in names}):
         for r in kite.instruments(ex):
@@ -137,7 +138,7 @@ def instruments(kite: KiteConnect, today: datetime.date, names: list[str]) -> di
                 futs.setdefault(n, []).append((r["expiry"], r["tradingsymbol"], int(r["instrument_token"]), ex))
     for n in names:
         if n in out:
-            keep = sorted(out[n])[:2]
+            keep = sorted(out[n])[:3]
             out[n] = {x: out[n][x] for x in keep}
         if futs.get(n):
             _, ts, tok, ex = min(futs[n])
@@ -154,6 +155,29 @@ def prev_oi(kite: KiteConnect, token: int, day: datetime.date) -> float:
                                 datetime.datetime.combine(day - datetime.timedelta(days=1), datetime.time(15, 30)),
                                 "day", oi=True)
     return float(rows[-1]["oi"]) if rows else 0.0
+
+
+def use_expiries(exps: list[str], day_s: str, e: dict) -> list[str]:
+    """Expiries whose OI is added up: the nearest OITR_EXPIRIES (2); on an expiry day the expiring one is dropped
+    (its OI swings as positions close) and the next ones are used."""
+    n = int(cfg(e, "OITR_EXPIRIES", 2))
+    exps = [x for x in sorted(exps) if x >= day_s]
+    if exps and exps[0] == day_s:
+        exps = exps[1:]
+    return exps[:n]
+
+
+def add_leg(per: dict, base: dict, key: tuple, oi: float, vol: float, ltp: float, b: float, first: bool) -> None:
+    """Add one contract into the per-strike totals (OI and volume summed over expiries; premium from the
+    nearest expiry used)."""
+    if key not in per:
+        per[key] = {"oi": 0.0, "vol": 0.0, "ltp": 0.0}
+        base[key] = 0.0
+    per[key]["oi"] += oi
+    per[key]["vol"] += vol
+    base[key] += b
+    if first:
+        per[key]["ltp"] = ltp
 
 
 def weight(k: float, center: float, step: float) -> float:
@@ -537,7 +561,6 @@ def scorecard(kite: KiteConnect, log: list, day: datetime.date, minute_data=None
 # ───────────────────────── live ─────────────────────────
 
 def live(a, e: dict) -> None:
-    topic = e.get("OITR_TOPIC") or "oi-change-alert-index"
     now = datetime.datetime.now(IST).replace(tzinfo=None)
     today, hm = now.date(), now.strftime("%H:%M")
     if not a.force and (now.weekday() >= 5 or not RUN_FROM <= now.time() <= RUN_TO):
@@ -546,6 +569,19 @@ def live(a, e: dict) -> None:
     kite = kite_of(e)
     day = DATA / str(today)
     day.mkdir(parents=True, exist_ok=True)
+    lock = day / "run.lock"
+    if lock.exists() and time.time() - lock.stat().st_mtime < 150:
+        print(f"[{hm}] previous scan still running — skipped")
+        return
+    lock.touch()
+    try:
+        _live(a, e, now, today, hm, names, kite, day)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def _live(a, e, now, today, hm, names, kite, day) -> None:
+    topic = e.get("OITR_TOPIC") or "oi-change-alert-index"
     base_p, state_p = day / "base.json", day / "state.json"
     base_s = json.loads(base_p.read_text()) if base_p.exists() else {}
     state = json.loads(state_p.read_text()) if state_p.exists() else {}
@@ -561,12 +597,13 @@ def live(a, e: dict) -> None:
     for name in names:
         try:
             ex = INDEX[name][0]
-            exps = sorted(instr.get(name, {}))
-            expiry = exps[0]
-            buy_exp = exps[1] if expiry == str(today) and len(exps) > 1 else expiry
+            all_exps = sorted(instr.get(name, {}))
+            used = use_expiries(all_exps, str(today), e)
+            expiry = "+".join(used)                         # the set of expiries added up
+            buy_exp = used[0]                               # buy the nearest one used (next week's on expiry day)
             spot = float(spots[INDEX[name][1]]["last_price"])
-            legs = instr[name][expiry]
-            strikes = sorted({l["strike"] for l in legs})
+            strikes = sorted({l["strike"] for l in instr[name][used[0]]})
+            legs = [dict(l, exp=x) for x in used for l in instr[name][x]]
             step = min(b - a_ for a_, b in zip(strikes, strikes[1:])) if len(strikes) > 1 else 50
             st = state.setdefault(name, {})
             atm = min(strikes, key=lambda k: abs(k - spot))
@@ -592,10 +629,9 @@ def live(a, e: dict) -> None:
                 d = q.get(f"{ex}:{l['ts']}")
                 if not d or l["ts"] not in base_s:
                     continue
-                key = (l["strike"], l["type"])
-                per[key] = {"oi": float(d.get("oi") or 0) / lot, "vol": float(d.get("volume") or 0) / lot,
-                            "ltp": float(d.get("last_price") or 0)}
-                base[key] = float(base_s[l["ts"]]) / lot
+                add_leg(per, base, (l["strike"], l["type"]), float(d.get("oi") or 0) / lot,
+                        float(d.get("volume") or 0) / lot, float(d.get("last_price") or 0),
+                        float(base_s[l["ts"]]) / lot, l["exp"] == used[0])
             fq = q.get(f"{fut['ex']}:{fut['ts']}", {}) if fut else {}
             row = build_row(hm, spot, per, base, st["center"], step, expiry,
                             float(fq.get("last_price") or 0), float(fq.get("oi") or 0) / lot)
@@ -633,7 +669,7 @@ def live(a, e: dict) -> None:
                 except Exception:
                     return 0.0
 
-            eng = Engine(name, e, st, log, step, expiry == str(today))
+            eng = Engine(name, e, st, log, step, bool(all_exps) and all_exps[0] == str(today))
             evs, info, _ = eng.run(rows, per, prev_per, price, price_now)
             all_events[name], infos[name], nows[name] = evs, info, row
             j = info["j"]
@@ -692,28 +728,28 @@ def replay(e: dict, day_s: str) -> None:
     n = int(cfg(e, "OITR_STRIKES", 5))
     data = {}
     for name in names:
-        exps = [x for x in sorted(instr.get(name, {})) if x >= day_s]
-        if not exps:
-            print(f"{name}: that day's expiry is no longer listed — pick a day of a live expiry")
+        used = use_expiries(list(instr.get(name, {})), day_s, e)
+        if not used:
+            print(f"{name}: that day's expiries are no longer listed — pick a day of a live expiry")
             continue
-        expiry = exps[0]
+        expiry = "+".join(used)
         spot = {c["date"].strftime("%H:%M"): c["close"] for c in kite.historical_data(INDEX[name][2], t0, t1, "minute")}
         if not spot:
             print(f"{name}: no index data for {day}")
             continue
-        legs = instr[name][expiry]
-        strikes = sorted({l["strike"] for l in legs})
+        legs = [dict(l, exp=x) for x in used for l in instr[name][x]]
+        strikes = sorted({l["strike"] for l in instr[name][used[0]]})
         step = min(b - a for a, b in zip(strikes, strikes[1:]))
         center = min(strikes, key=lambda k: abs(k - next(iter(spot.values()))))
         i = strikes.index(center)
         pick = set(strikes[max(0, i - n): i + n + 1])
         lot = legs[0]["lot"]
         opt, base = {}, {}
-        print(f"{name}: loading {2 * len(pick)} contracts…")
+        print(f"{name}: loading {sum(1 for l in legs if l['strike'] in pick)} contracts ({expiry})…")
         for l in legs:
             if l["strike"] not in pick:
                 continue
-            key = (l["strike"], l["type"])
+            key = (l["strike"], l["type"], l["exp"])
             base[key] = prev_oi(kite, l["token"], day) / lot
             opt[key] = ({c["date"].strftime("%H:%M"): c for c in
                          kite.historical_data(l["token"], t0, t1, "minute", oi=True)}, l)
@@ -722,12 +758,12 @@ def replay(e: dict, day_s: str) -> None:
         fbars = {}
         if fut:
             fbars = {c["date"].strftime("%H:%M"): c for c in kite.historical_data(fut["token"], t0, t1, "minute", oi=True)}
-        data[name] = dict(expiry=expiry, spot=spot, step=step, center=center, lot=lot, opt=opt, base=base,
+        data[name] = dict(expiry=expiry, first=used[0], spot=spot, step=step, center=center, lot=lot, opt=opt, base=base,
                           fbars=fbars, rows=[], cum={}, prev_per={})
     if not data:
         return
     state, log, all_lines = {}, [], []
-    engines = {nm: Engine(nm, e, state.setdefault(nm, {}), log, d["step"], d["expiry"] == day_s)
+    engines = {nm: Engine(nm, e, state.setdefault(nm, {}), log, d["step"], False)
                for nm, d in data.items()}
     for nm, d in data.items():
         print(f"{nm} {day} expiry {d['expiry']} strikes {min(k for k, _ in d['opt']):g}–{max(k for k, _ in d['opt']):g}")
@@ -738,7 +774,7 @@ def replay(e: dict, day_s: str) -> None:
         for nm, d in data.items():
             if hm not in d["spot"]:
                 continue
-            per = {}
+            per, base = {}, {}
             for key, (m, l) in d["opt"].items():
                 c = d["cum"].setdefault(key, {"oi": None, "vol": 0.0, "ltp": 0.0})
                 if hm in m:
@@ -746,23 +782,23 @@ def replay(e: dict, day_s: str) -> None:
                     c["vol"] += m[hm]["volume"] / d["lot"]
                     c["ltp"] = m[hm]["close"]
                 if c["oi"] is not None:
-                    per[key] = dict(c)
+                    add_leg(per, base, key[:2], c["oi"], c["vol"], c["ltp"], d["base"][key], key[2] == d["first"])
             if not per:
                 continue
             if hm in d["fbars"]:
                 last_fut[nm] = (d["fbars"][hm]["close"], d["fbars"][hm]["oi"] / d["lot"])
-            row = build_row(hm, d["spot"][hm], per, d["base"], d["center"], d["step"], d["expiry"], *last_fut[nm])
+            row = build_row(hm, d["spot"][hm], per, base, d["center"], d["step"], d["expiry"], *last_fut[nm])
             d["rows"].append(row)
 
-            def price(side, spot_, _d=d, _hm=hm):
-                k = min({kk for kk, t in _d["opt"] if t == side}, key=lambda x: abs(x - spot_))
-                return (f"{k:g} {side} ({_d['expiry']})", _d["opt"][(k, side)][1]["ts"], 0, "",
-                        _d["cum"][(k, side)]["ltp"])
+            def price(side, spot_, _d=d):
+                k = min({kk for kk, t, x in _d["opt"] if t == side and x == _d["first"]}, key=lambda v: abs(v - spot_))
+                key = (k, side, _d["first"])
+                return (f"{k:g} {side} ({_d['first']})", _d["opt"][key][1]["ts"], 0, "", _d["cum"][key]["ltp"])
 
             def price_now(tr, _d=d):
-                for (k, t), (m, l) in _d["opt"].items():
+                for key, (m, l) in _d["opt"].items():
                     if l["ts"] == tr["ts"]:
-                        return _d["cum"][(k, t)]["ltp"]
+                        return _d["cum"][key]["ltp"]
                 return 0.0
 
             evs, info, _ = engines[nm].run(d["rows"], per, d["prev_per"], price, price_now)
