@@ -28,7 +28,8 @@ Alerts (09:30–15:00; expiry day of the watched expiry until 14:30):
 
 Exit pushes for every open alert: 🎯 TARGET (wall reached) · ❌ STOP (index level broken or premium −25 %)
   · 🚪 EXIT (opposite OI jump, or the 15-min flow turned against it) · ⏰ 15:15. Each with premium now and P&L %.
-Scorecard at 15:25: every alert, its best move in 15 / 30 min, the exit result → push + scorecard.csv.
+Day report at 16:00 (push): every alert — entry, exit, time held, index move, option result, ₹ for 1 lot,
+  totals by tag — plus scorecard.csv. Manual: --report [YYYY-MM-DD].
 
 Settings (.env, all optional): OITR_TOPIC (oi-change-alert-index), OITR_SYMBOLS, OITR_STRIKES, OITR_WINDOW (15),
   OITR_MIN_FLOW, OITR_RATIO, OITR_COOLDOWN (45), OITR_JUMP_X, OITR_JUMP_VOL, OITR_JUMP_COOLDOWN (10),
@@ -382,8 +383,9 @@ def suggest(side: str, kind: str, mtype: str, fut: str, tag: str, dist: float) -
 class Engine:
     """One minute of one index → events (alerts / exits). State lives in `st` (saved between runs)."""
 
-    def __init__(self, name: str, e: dict, st: dict, log: list, step: float, is_expiry_day: bool):
+    def __init__(self, name: str, e: dict, st: dict, log: list, step: float, is_expiry_day: bool, lot: int = 1):
         self.name, self.e, self.st, self.log, self.step, self.expiry_day = name, e, st, log, step, is_expiry_day
+        self.lot = lot
         st.setdefault("open", {})
 
     def window_ok(self, hm: str) -> str:
@@ -441,7 +443,8 @@ class Engine:
                                          "alert only — no order placed"]})
                 for L in self.log:
                     if L["index"] == self.name and L["time"] == tr["time"] and L["side"] == side and not L.get("exit"):
-                        L.update(exit=hm, exit_prem=p_now, exit_pnl=round(pnl, 1), exit_why=icon)
+                        L.update(exit=hm, exit_prem=p_now, exit_pnl=round(pnl, 1), exit_why=icon, exit_spot=spot,
+                                 peak=tr.get("peak"))
                 del st["open"][side]
 
         # new alerts
@@ -514,11 +517,13 @@ class Engine:
                                          f"why: reversal — new BUY {side} alert", "alert only — no order placed"]})
                 for L in self.log:
                     if L["index"] == self.name and L["time"] == tr["time"] and L["side"] == other and not L.get("exit"):
-                        L.update(exit=hm, exit_prem=p_now, exit_pnl=round(pnl, 1), exit_why="🔄 reversal")
+                        L.update(exit=hm, exit_prem=p_now, exit_pnl=round(pnl, 1), exit_why="🔄 EXIT", exit_spot=spot,
+                                 peak=tr.get("peak"))
             st["open"][side] = {"time": hm, "spot": spot, "stop": stop, "target": target, "opt": opt, "ts": ts,
                                 "token": tok, "ex": ex, "prem": prem, "tag": tag}
             st[f"last_{kind}_{side}"] = hm
-            self.log.append({"index": self.name, "time": hm, "kind": kind, "side": side, "tag": tag, "type": mtype,
+            self.log.append({"lot": self.lot, "index": self.name, "time": hm, "kind": kind, "side": side, "tag": tag,
+                             "type": mtype,
                              "opt": opt, "ts": ts, "token": tok, "ex": ex, "prem": prem, "spot": spot})
             events.append({"kind": "alert", "alert": kind, "side": side, "tag": tag,
                            "title": f"{icon} {self.name} BUY {side} — {'OI jump' if kind == 'JUMP' else '15-min OI flow'}",
@@ -578,11 +583,100 @@ def scorecard(kite: KiteConnect, log: list, day: datetime.date, minute_data=None
     return head + "\n" + "\n".join(lines), rows
 
 
+def day_report(log: list, day: datetime.date, ranges: dict) -> str:
+    """Every alert of the day: entry, exit, time held, index move, option result and ₹ for 1 lot."""
+    out, total, won, lost = [], 0.0, [], []
+    for i, L in enumerate(log, 1):
+        ent, lot = L.get("prem") or 0.0, L.get("lot") or 1
+        if L.get("exit"):
+            ex = L.get("exit_prem") or 0.0
+            rs = (ex - ent) * lot if ent and ex else 0.0
+            pct = (ex / ent - 1) * 100 if ent and ex else 0.0
+            held = mins(L["time"], L["exit"])
+            mv = (L.get("exit_spot") or L["spot"]) - L["spot"]
+            against = (mv > 0) == (L["side"] == "PE") and mv != 0
+            best = ""
+            if L.get("peak") and ent and L["peak"] > ex * 1.02:
+                best = f" (best ₹{round(L['peak'], 2):g}, {(L['peak'] / ent - 1) * 100:+.0f}%)"
+            out.append(f"{i}. {L['time']} {L['index']} {L['opt']} [{L['tag']}]\n"
+                       f"   in ₹{ent:g} · index {L['spot']:,.0f}\n"
+                       f"   out {L['exit']} {L['exit_why']} ₹{ex:g}{best}\n"
+                       f"   held {held // 60}h {held % 60}m · index {mv:+.0f}{' against' if against else ''} · "
+                       f"{pct:+.0f}% · {'+' if rs >= 0 else '−'}₹{abs(rs):,.0f}")
+            total += rs
+            (won if rs > 0 else lost).append(rs)
+        else:
+            out.append(f"{i}. {L['time']} {L['index']} {L['opt']} [{L['tag']}] in ₹{ent:g} · still open")
+    head = [f"📋 OI trend report {day:%d %b} — 1 lot each"]
+    for n, (hi, lo, cl) in ranges.items():
+        head.append(f"{n}: high {hi:,.1f} · low {lo:,.1f} · close {cl:,.1f}")
+    if not log:
+        return "\n".join(head + ["no alerts today"])
+    foot = (f"TOTAL {'+' if total >= 0 else '−'}₹{abs(total):,.0f} · {len(won)} winners "
+            f"(+₹{sum(won):,.0f}) · {len(lost)} losers (−₹{abs(sum(lost)):,.0f})")
+    tags = {}
+    for L in log:
+        if L.get("exit") and L.get("prem") and L.get("exit_prem"):
+            tags.setdefault(L["tag"], []).append((L["exit_prem"] - L["prem"]) * (L.get("lot") or 1))
+    by_tag = " · ".join(f"{t} {len(v)}: {'+' if sum(v) >= 0 else '−'}₹{abs(sum(v)):,.0f}" for t, v in tags.items())
+    return ("\n".join(head + [foot, by_tag]) + "\n\n" + "\n\n".join(out) +
+            "\n\npremiums = live prices at alert / exit; no brokerage or slippage")
+
+
+def push_long(topic: str, title: str, body: str) -> None:
+    """ntfy keeps a message to ~4 KB: split on alert boundaries."""
+    parts, cur = [], ""
+    for block in body.split("\n\n"):
+        if cur and len((cur + "\n\n" + block).encode()) > 3800:
+            parts.append(cur)
+            cur = block
+        else:
+            cur = f"{cur}\n\n{block}" if cur else block
+    parts.append(cur)
+    for i, ptxt in enumerate(parts, 1):
+        push(topic, title + (f" ({i}/{len(parts)})" if len(parts) > 1 else ""), ptxt, "default")
+
+
+def send_report(e: dict, today: datetime.date, dry: bool = False) -> None:
+    day = DATA / str(today)
+    sp = day / "state.json"
+    state = json.loads(sp.read_text()) if sp.exists() else {}
+    log = state.get("_log", [])
+    ranges = {}
+    for n in names_of(e):
+        p = day / f"{n}.csv"
+        if p.exists():
+            with p.open() as fh:
+                sp_ = [float(r["spot"]) for r in csv.DictReader(fh)]
+            if sp_:
+                ranges[n] = (max(sp_), min(sp_), sp_[-1])
+    text = day_report(log, today, ranges)
+    print(text)
+    if not dry:
+        # alerts as separate blocks so a long day splits cleanly
+        push_long(e.get("OITR_TOPIC") or "oi-change-alert-index", f"📋 OI trend report {today:%d %b}",
+                  text)
+        if log:
+            try:
+                _, rows = scorecard(kite_of(e), log, today)
+                write_csv(day / "scorecard.csv", rows)
+            except Exception as ex:
+                print(f"scorecard.csv: {ex}")
+        state["_report"] = True
+        if sp.exists():
+            sp.write_text(json.dumps(state))
+
+
 # ───────────────────────── live ─────────────────────────
 
 def live(a, e: dict) -> None:
     now = datetime.datetime.now(IST).replace(tzinfo=None)
     today, hm = now.date(), now.strftime("%H:%M")
+    if now.weekday() < 5 and datetime.time(16, 0) <= now.time() < datetime.time(16, 30) and not a.force:
+        sp = DATA / str(today) / "state.json"
+        if sp.exists() and not json.loads(sp.read_text()).get("_report"):
+            send_report(e, today, a.dry_run)
+        return
     if not a.force and (now.weekday() >= 5 or not RUN_FROM <= now.time() <= RUN_TO):
         return
     names = names_of(e)
@@ -689,7 +783,7 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
                 except Exception:
                     return 0.0
 
-            eng = Engine(name, e, st, log, step, bool(all_exps) and all_exps[0] == str(today))
+            eng = Engine(name, e, st, log, step, bool(all_exps) and all_exps[0] == str(today), lot)
             evs, info, _ = eng.run(rows, per, prev_per, price, price_now)
             all_events[name], infos[name], nows[name] = evs, info, row
             j = info["j"]
@@ -718,11 +812,6 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
                 body += "\nopen: " + ", ".join(f"{s} {t['opt']} from {t['time']}" for s, t in st["open"].items())
             push(topic, f"{name} OI trend {hm}", body, "default")
             st["summary_at"] = hm
-    if hm >= "15:25" and not state.get("_eod") and log and not a.dry_run:
-        text, rows_ = scorecard(kite, log, today)
-        push(topic, f"OI trend scorecard {today}", text, "default")
-        write_csv(day / "scorecard.csv", rows_)
-        state["_eod"] = True
     if not a.dry_run:
         base_p.write_text(json.dumps(base_s))
         state_p.write_text(json.dumps(state))
@@ -784,7 +873,7 @@ def replay(e: dict, day_s: str) -> None:
     if not data:
         return
     state, log, all_lines = {}, [], []
-    engines = {nm: Engine(nm, e, state.setdefault(nm, {}), log, d["step"], False)
+    engines = {nm: Engine(nm, e, state.setdefault(nm, {}), log, d["step"], False, d["lot"])
                for nm, d in data.items()}
     for nm, d in data.items():
         print(f"{nm} {day} expiry {d['expiry']} strikes {min(x[0] for x in d['opt']):g}–{max(x[0] for x in d['opt']):g}")
@@ -862,6 +951,9 @@ def replay(e: dict, day_s: str) -> None:
                   f"+ volume ≥ {cfg(e, 'OITR_JUMP_VOL', 2):g}× {g[2]} · + index agrees {g[3]} · + premium rising {g[4]}")
     text, _ = scorecard(kite, log, day, minute_data=bars_of)
     print("\nSCORECARD\n" + text)
+    ranges = {nm: (max(d["spot"].values()), min(d["spot"].values()), list(d["spot"].values())[-1])
+              for nm, d in data.items() if d["spot"]}
+    print("\n" + day_report(log, day, ranges))
 
 
 def main() -> None:
@@ -871,6 +963,8 @@ def main() -> None:
     ap.add_argument("--test-push", action="store_true")
     ap.add_argument("--replay", metavar="YYYY-MM-DD", help="rerun a past day from Kite minute OI, print alerts")
     ap.add_argument("--scorecard", action="store_true", help="push today's scorecard now")
+    ap.add_argument("--report", nargs="?", const="today", metavar="YYYY-MM-DD",
+                    help="push the day report now (default today)")
     a = ap.parse_args()
     e = env()
     if a.replay:
@@ -880,6 +974,10 @@ def main() -> None:
         push(e.get("OITR_TOPIC") or "oi-change-alert-index", "OI trend bot — test",
              "Test push from oi_trend_bot.py — alerts only, no orders.")
         print("test push sent")
+        return
+    if a.report:
+        d_ = datetime.datetime.now(IST).date() if a.report == "today" else datetime.date.fromisoformat(a.report)
+        send_report(e, d_, a.dry_run)
         return
     if a.scorecard:
         today = datetime.datetime.now(IST).date()
