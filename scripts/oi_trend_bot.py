@@ -766,7 +766,7 @@ def replay(e: dict, day_s: str) -> None:
     engines = {nm: Engine(nm, e, state.setdefault(nm, {}), log, d["step"], False)
                for nm, d in data.items()}
     for nm, d in data.items():
-        print(f"{nm} {day} expiry {d['expiry']} strikes {min(k for k, _ in d['opt']):g}–{max(k for k, _ in d['opt']):g}")
+        print(f"{nm} {day} expiry {d['expiry']} strikes {min(x[0] for x in d['opt']):g}–{max(x[0] for x in d['opt']):g}")
     minutes = sorted(set().union(*[d["spot"].keys() for d in data.values()]))
     last_fut = {nm: (0.0, 0.0) for nm in data}
     for hm in minutes:
@@ -813,7 +813,7 @@ def replay(e: dict, day_s: str) -> None:
 
     def bars_of(L):
         for d in data.values():
-            for (k, t), (m, l) in d["opt"].items():
+            for _key, (m, l) in d["opt"].items():
                 if l["ts"] == L["ts"]:
                     return [(hm, c["high"], c["low"], c["close"]) for hm, c in sorted(m.items()) if hm >= L["time"]]
         return []
