@@ -34,6 +34,12 @@ Exits — OITR_LOTS (2) lots per alert, on a ladder of index levels: previous-da
             = reversal → 🚪 EXIT; no level left → rides to 15:15
   emergency (all lots): 🚪 day bias turned away (2 scans, same strike set) · 🚪 opposite ⚡ OI jump ·
             ❌ premium −25% · ⏰ 15:15. No opposite alert while a trade is open.
+Orders (OITR_AUTO_TRADE=1 in .env; off by default — alerts only):
+  each BUY alert buys OITR_LOTS (2) lots of the alert's option, LIMIT just above the ask (cancelled if not
+  filled in 8 s), product OITR_PRODUCT (MIS); a stop-loss SELL in Kite OITR_SAFETY_SL (30) % below the fill is
+  a safety net if the bot stops. Every exit push sells its lots (lot 1 / the rest), never more than the open
+  position; an unfilled sell is retried next minute. OITR_TRADE_NAMES (NIFTY,SENSEX), OITR_MAX_ORDERS (20/day).
+  The result line ("order ✓ …" / "order ✗ …") is added to the push.
 Day report at 16:00 (push): every alert — entry, exit, time held, index move, option result, ₹ for 1 lot,
   totals by tag — plus scorecard.csv. Manual: --report [YYYY-MM-DD].
 
@@ -518,7 +524,8 @@ class Engine:
                          f"({tr['stop_name']})" + (f" · next {tr['target_name']} {tr['target']:.0f}" if tr.get("target")
                                                   else " · no level left — rides to 15:15"))
         lines.append("alert only — no order placed")
-        events.append({"kind": "exit", "title": title, "lines": lines})
+        events.append({"kind": "exit", "title": title, "lines": lines, "side": side, "tr": tr, "lots": lots,
+                       "final": not left})
         if left:
             return
         parts = tr["parts"]
@@ -669,7 +676,7 @@ class Engine:
             self.log.append({"lot": self.lot, "lots0": lots0, "index": self.name, "time": hm, "kind": kind,
                              "side": side, "tag": tag, "type": mtype,
                              "opt": opt, "ts": ts, "token": tok, "ex": ex, "prem": prem, "spot": spot})
-            events.append({"kind": "alert", "alert": kind, "side": side, "tag": tag,
+            events.append({"kind": "alert", "alert": kind, "side": side, "tag": tag, "tr": st["open"][side],
                            "title": f"{icon} {self.name} BUY {side} — {'OI jump' if kind == 'JUMP' else '15-min OI flow'}",
                            "lines": lines})
             break                                        # one alert per index per minute
@@ -818,6 +825,162 @@ def send_report(e: dict, today: datetime.date, dry: bool = False) -> None:
 
 # ───────────────────────── live ─────────────────────────
 
+def tick(x: float, size: float = 0.05) -> float:
+    return round(round(x / size) * size, 2)
+
+
+def order_wait(kite: KiteConnect, oid) -> tuple[str, str, float, int]:
+    """Wait ~8 s for an order → (status, message, average price, filled qty); cancels it if still open."""
+    status, why, avg, filled = "OPEN", "", 0.0, 0
+    for _ in range(4):
+        time.sleep(2)
+        try:
+            h = kite.order_history(oid)[-1]
+            status, why = h.get("status", status), h.get("status_message") or ""
+            avg, filled = float(h.get("average_price") or 0), int(h.get("filled_quantity") or 0)
+            if status in ("COMPLETE", "REJECTED", "CANCELLED"):
+                return status, why, avg, filled
+        except Exception:
+            pass
+    try:
+        kite.cancel_order(variety=kite.VARIETY_REGULAR, order_id=oid)
+        time.sleep(1)
+        h = kite.order_history(oid)[-1]
+        avg, filled = float(h.get("average_price") or 0), int(h.get("filled_quantity") or 0)
+    except Exception:
+        pass
+    return "CANCELLED", "not filled in 8 s", avg, filled
+
+
+def net_qty(kite: KiteConnect, ts: str, product: str) -> int:
+    for p in kite.positions().get("net", []):
+        if p["tradingsymbol"] == ts and p["product"] == product:
+            return int(p["quantity"])
+    return 0
+
+
+def buy_trade(kite: KiteConnect, e: dict, tr: dict, lot: int, product: str) -> str:
+    """LIMIT BUY lots × lot of the alert's option just above the ask; on a fill, a stop-loss SELL in Kite
+    OITR_SAFETY_SL % below as a safety net (the bot's own level exits come first). Fills go in tr["pos"]."""
+    ts, ex = tr["ts"], tr["ex"]
+    qty = lot * tr["lots0"]
+    try:
+        q = kite.quote([f"{ex}:{ts}"])[f"{ex}:{ts}"]
+        ask = float(((q.get("depth") or {}).get("sell") or [{}])[0].get("price") or 0)
+        ref = max(ask, float(q.get("last_price") or 0))
+        price = tick(ref * 1.005)
+        oid = kite.place_order(variety=kite.VARIETY_REGULAR, exchange=ex, tradingsymbol=ts,
+                               transaction_type=kite.TRANSACTION_TYPE_BUY, quantity=qty, product=product,
+                               order_type=kite.ORDER_TYPE_LIMIT, price=price, tag="oitrend")
+    except Exception as ex_:
+        return f"order ✗ BUY {ts} {qty} — {ex_}"
+    status, why, avg, filled = order_wait(kite, oid)
+    if not filled:
+        return f"order ✗ BUY {ts} {qty} @ ₹{price:g} — {status}" + (f": {why}" if why else "")
+    avg = avg or price
+    tr["pos"] = {"qty": filled, "fill": avg, "product": product, "lot": lot}
+    txt = f"order ✓ BUY {ts} {filled} @ ₹{avg:g} {product}" + (f" (part of {qty})" if filled < qty else "")
+    pct = cfg(e, "OITR_SAFETY_SL", 30)
+    if pct:
+        trig = max(0.05, tick(avg * (1 - pct / 100)))
+        try:
+            sid = kite.place_order(variety=kite.VARIETY_REGULAR, exchange=ex, tradingsymbol=ts,
+                                   transaction_type=kite.TRANSACTION_TYPE_SELL, quantity=filled, product=product,
+                                   order_type=kite.ORDER_TYPE_SL, price=max(0.05, tick(trig * 0.95)),
+                                   trigger_price=trig, tag="oitrend")
+            tr["pos"]["sl_oid"] = str(sid)
+            txt += f"\nsafety stop in Kite: ₹{trig:g} (−{pct:g}%)"
+        except Exception as ex_:
+            txt += f"\n⚠️ safety stop failed ({ex_}) — bot exits still run every minute"
+    return txt
+
+
+def sell_qty(kite: KiteConnect, ts: str, ex: str, qty: int, product: str) -> tuple[int, str]:
+    """LIMIT SELL up to qty (never more than the open position) at LTP − 2 % → (sold, text)."""
+    have = net_qty(kite, ts, product)
+    qty = min(qty, have)
+    if qty <= 0:
+        return 0, f"no open position in {ts} (already closed)"
+    try:
+        ltp = float(kite.ltp([f"{ex}:{ts}"])[f"{ex}:{ts}"]["last_price"])
+        oid = kite.place_order(variety=kite.VARIETY_REGULAR, exchange=ex, tradingsymbol=ts,
+                               transaction_type=kite.TRANSACTION_TYPE_SELL, quantity=qty, product=product,
+                               order_type=kite.ORDER_TYPE_LIMIT, price=max(0.05, tick(ltp * 0.98)), tag="oitrend")
+    except Exception as ex_:
+        return 0, f"sell ✗ {ts} {qty} — {ex_}"
+    status, why, avg, filled = order_wait(kite, oid)
+    if not filled:
+        return 0, f"sell ✗ {ts} {qty} — {status}" + (f": {why}" if why else "")
+    return filled, f"order ✓ SELL {ts} {filled} @ ₹{avg:g}" + (f" (of {qty})" if filled < qty else "")
+
+
+def sell_trade(kite: KiteConnect, tr: dict, lots: int, final: bool, pending: list) -> str:
+    """Sell `lots` of a bot position (all that is left when final); keeps the Kite safety stop in step."""
+    pos = tr.get("pos")
+    if not pos or pos.get("qty", 0) <= 0:
+        return "no position held — nothing to sell"
+    want = pos["qty"] if final else min(pos["qty"], pos["lot"] * lots)
+    sid = pos.get("sl_oid")
+    if sid:
+        try:
+            kite.cancel_order(variety=kite.VARIETY_REGULAR, order_id=sid)
+        except Exception:
+            pass
+        pos["sl_oid"] = None
+    sold, txt = sell_qty(kite, tr["ts"], tr["ex"], want, pos["product"])
+    pos["qty"] -= sold
+    if sold < want and "no open position" not in txt:
+        pending.append({"ts": tr["ts"], "ex": tr["ex"], "qty": want - sold, "product": pos["product"]})
+        txt += f" — retrying {want - sold} next minute"
+    elif "no open position" in txt:
+        pos["qty"] = 0
+    if pos["qty"] > 0 and not final:                      # put the safety stop back for what is left
+        try:
+            trig = max(0.05, tick(pos["fill"] * 0.7))
+            pos["sl_oid"] = str(kite.place_order(variety=kite.VARIETY_REGULAR, exchange=tr["ex"],
+                                                 tradingsymbol=tr["ts"], transaction_type=kite.TRANSACTION_TYPE_SELL,
+                                                 quantity=pos["qty"], product=pos["product"],
+                                                 order_type=kite.ORDER_TYPE_SL, price=max(0.05, tick(trig * 0.95)),
+                                                 trigger_price=trig, tag="oitrend"))
+        except Exception as ex_:
+            txt += f"\n⚠️ safety stop not re-placed ({ex_})"
+    return txt
+
+
+def do_orders(kite: KiteConnect, e: dict, state: dict, all_events: dict, lots_of: dict, hm: str) -> None:
+    """OITR_AUTO_TRADE=1: place / close real orders for this minute's alerts and exits."""
+    product = "NRML" if (e.get("OITR_PRODUCT") or "MIS").upper() == "NRML" else "MIS"
+    allow = [x.strip().upper() for x in (e.get("OITR_TRADE_NAMES") or "NIFTY,SENSEX").split(",") if x.strip()]
+    pending = state.setdefault("_pending_sells", [])
+    retry, pending[:] = list(pending), []
+    for p in retry:                                          # sells that did not fill last minute
+        sold, txt = sell_qty(kite, p["ts"], p["ex"], p["qty"], p["product"])
+        print(f"[{hm}] retry: {txt}")
+        if sold < p["qty"] and "no open position" not in txt:
+            pending.append(dict(p, qty=p["qty"] - sold))
+    max_orders = int(cfg(e, "OITR_MAX_ORDERS", 20))
+    for name, evs in all_events.items():
+        for ev in evs:
+            tr = ev.get("tr")
+            if not tr:
+                continue
+            if ev["kind"] == "alert":
+                if name not in allow:
+                    txt = f"no order — {name} not in OITR_TRADE_NAMES"
+                elif state.get("_orders", 0) >= max_orders:
+                    txt = f"no order — {max_orders} orders already today (OITR_MAX_ORDERS)"
+                else:
+                    state["_orders"] = state.get("_orders", 0) + 1
+                    txt = buy_trade(kite, e, tr, lots_of[name], product)
+            elif ev["kind"] == "exit":
+                txt = sell_trade(kite, tr, ev["lots"], ev["final"], pending)
+            else:
+                continue
+            ev["lines"] = [x for x in ev["lines"] if x != "alert only — no order placed"] + txt.split("\n")
+            if "✗" in txt or "⚠️" in txt:
+                ev["title"] = "⚠️ " + ev["title"]
+
+
 def live(a, e: dict) -> None:
     now = datetime.datetime.now(IST).replace(tzinfo=None)
     today, hm = now.date(), now.strftime("%H:%M")
@@ -856,7 +1019,7 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
         if lt and all(hasattr(t, "date") and t.date() < today for t in lt):
             print(f"[{hm}] market closed today")
             return
-    all_events, infos, nows = {}, {}, {}
+    all_events, infos, nows, lots_of = {}, {}, {}, {}
     for name in names:
         try:
             ex = INDEX[name][0]
@@ -880,6 +1043,7 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
             keys = [f"{ex}:{l['ts']}" for l in sel] + ([f"{fut['ex']}:{fut['ts']}"] if fut else [])
             q = kite.quote(keys)
             lot = sel[0]["lot"]
+            lots_of[name] = int(lot)
             for l in sel:
                 if l["ts"] not in base_s:
                     try:
@@ -949,6 +1113,12 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
         except Exception as ex_:
             print(f"[{hm}] {name}: scan failed — {ex_!r}")
     star_both(all_events, infos)
+    if e.get("OITR_AUTO_TRADE", "0") == "1" and not a.dry_run:
+        try:
+            do_orders(kite, e, state, all_events, lots_of, hm)
+        except Exception as ex_:
+            print(f"[{hm}] orders failed — {ex_!r}")
+            push(topic, "⚠️ OI trend orders failed", f"{hm} {ex_!r} — check Kite positions now")
     for name, evs in all_events.items():
         for ev in evs:
             print("\n".join(ev["lines"]))
