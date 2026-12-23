@@ -3,7 +3,7 @@ Index OI-trend bot — NiftyTrader "Trending OI" style, every minute, ntfy alert
 
 Every scan, per index (OITR_SYMBOLS, default NIFTY,SENSEX), on ATM ± OITR_STRIKES (5), OI added up over the
 nearest OITR_EXPIRIES (2) expiries — on an expiry day the expiring one is dropped and the next 2 are used, since
-its OI swings as positions close (one strike set for the day, re-centred only after a 3-strike move):
+its OI swings as positions close (one strike set for the day, re-centred only after a 5-strike move):
   CE chg / PE chg   Σ (OI now − OI at yesterday's close) of those calls / puts, in lots
   gap               PE chg − CE chg  (NiftyTrader "Diff in OI"); its 1-minute move = "Chg. in Dir."
   weighted gap      the same with near-ATM strikes counted fully, 2–3 strikes away 0.6, further 0.3
@@ -238,17 +238,28 @@ def same_set(rows: list[dict]) -> list[dict]:
     return [r for r in rows if r["atm"] == now["atm"] and r["expiry"] == now["expiry"]]
 
 
+def fresh(rows: list[dict]) -> list[dict]:
+    """Only the scans where the exchange's OI actually changed (BSE publishes SENSEX OI only every few minutes;
+    the minutes in between repeat the same OI and would make every update look like a jump)."""
+    out = []
+    for r in rows:
+        if not out or (r["ce_chg"], r["pe_chg"]) != (out[-1]["ce_chg"], out[-1]["pe_chg"]):
+            out.append(r)
+    return out
+
+
 def jump(rows: list[dict], e: dict) -> dict | None:
-    same = same_set(rows)
-    if len(same) < 12:
+    allm = same_set(rows)
+    if len(allm) < 12:
         return None
-    now, prev = same[-1], same[-2]
-    if mins(prev["time"], now["time"]) > 3:
-        return None
-    hist = same[3:-1]                                       # skip the opening minutes' noise
+    same = fresh(allm)
+    now, prev = allm[-1], same[-2] if len(same) >= 2 else None
+    if prev is None or same[-1] is not now or mins(prev["time"], now["time"]) > 5:
+        return None                                         # no fresh OI this minute
+    hist = same[2:-1]                                       # skip the opening updates' noise
     moves = [abs(b["wgap"] - a["wgap"]) for a, b in zip(hist, hist[1:])]
     vols = [(b["ce_vol"] + b["pe_vol"]) - (a["ce_vol"] + a["pe_vol"]) for a, b in zip(hist, hist[1:])]
-    if len(moves) < 8:
+    if len(moves) < 6:
         return None
     norm, vavg = sum(moves) / len(moves), sum(vols) / len(vols)
     dg = now["wgap"] - prev["wgap"]
@@ -267,7 +278,7 @@ def jump(rows: list[dict], e: dict) -> dict | None:
             j["blocked"] = "option premium not rising"
         else:
             j["signal"] = side
-        recent = [r["spot"] for r in same[-4:]]
+        recent = [r["spot"] for r in allm[-4:]]
         j["swing"] = min(recent) if side == "CE" else max(recent)
     return j
 
@@ -722,7 +733,7 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
             st = state.setdefault(name, {})
             atm = min(strikes, key=lambda k: abs(k - spot))
             c = st.get("center")
-            if c not in strikes or st.get("center_exp") != expiry or abs(strikes.index(c) - strikes.index(atm)) > 3:
+            if c not in strikes or st.get("center_exp") != expiry or abs(strikes.index(c) - strikes.index(atm)) > 4:
                 st.update(center=atm, center_exp=expiry)
             i, n = strikes.index(st["center"]), int(cfg(e, "OITR_STRIKES", 5))
             pick = set(strikes[max(0, i - n): i + n + 1])
