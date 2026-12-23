@@ -26,8 +26,14 @@ Alerts (09:30–15:00; expiry day of the watched expiry until 14:30):
   Skipped: index within 0.15 % of the opposite OI wall (no room), premiums not agreeing.
   While an alert is open, the same side does not alert again; the opposite side closes it (reversal).
 
-Exit pushes for every open alert: 🚪 day bias turned away (2 scans, same strike set) · 🎯 TARGET (wall reached) · ❌ STOP (index level broken or premium −25 %)
-  · 🚪 EXIT (opposite OI jump, or the 15-min flow turned against it) · ⏰ 15:15. Each with premium now and P&L %.
+Exits — OITR_LOTS (2) lots per alert, on a ladder of index levels: previous-day pivots P / R1–R3 / S1–S3, CPR
+  (BC / TC), the 5-min Supertrend(10,3) and the OI walls (levels within 0.04 % merged):
+  stop      the nearest level behind the entry − OITR_LEVEL_BUF (0.05 %), at least OITR_STOP_PCT (0.1 %) away
+  💰 LOT 1  booked when the index reaches the first level ahead (≥ OITR_T1_MIN 0.1 % away; "near" = within 0.02 %)
+  lot 2     rides level by level: each level reached becomes its stop (📈 push); back through it by the buffer
+            = reversal → 🚪 EXIT; no level left → rides to 15:15
+  emergency (all lots): 🚪 day bias turned away (2 scans, same strike set) · 🚪 opposite ⚡ OI jump ·
+            ❌ premium −25% · ⏰ 15:15. No opposite alert while a trade is open.
 Day report at 16:00 (push): every alert — entry, exit, time held, index move, option result, ₹ for 1 lot,
   totals by tag — plus scorecard.csv. Manual: --report [YYYY-MM-DD].
 
@@ -333,6 +339,73 @@ def bias_turned(rows: list[dict], side: str, tr: dict) -> bool:
     return all(b == opposite for b in last2)
 
 
+def pivots(h: float, l: float, c: float) -> list:
+    """Classic floor pivots + CPR from the previous day's high / low / close (as on Kite charts)."""
+    p = (h + l + c) / 3
+    bc = (h + l) / 2
+    tc = 2 * p - bc
+    bc, tc = min(bc, tc), max(bc, tc)
+    r = h - l
+    return [(p, "P"), (bc, "BC"), (tc, "TC"), (2 * p - l, "R1"), (p + r, "R2"), (h + 2 * (p - l), "R3"),
+            (2 * p - h, "S1"), (p - r, "S2"), (l - 2 * (h - p), "S3")]
+
+
+def supertrend(bars: list, n: int = 10, mult: float = 3.0) -> float | None:
+    """Supertrend of (high, low, close) bars; the value on the last bar."""
+    if len(bars) < n + 2:
+        return None
+    atr, fu, fl, st_, pc = None, None, None, None, None
+    for i, (h, l, c) in enumerate(bars):
+        tr = h - l if pc is None else max(h - l, abs(h - pc), abs(l - pc))
+        atr = tr if atr is None else (atr * (n - 1) + tr) / n
+        mid = (h + l) / 2
+        ub, lb = mid + mult * atr, mid - mult * atr
+        if fu is None:
+            fu, fl, st_ = ub, lb, ub
+        else:
+            nfu = ub if (ub < fu or pc > fu) else fu
+            nfl = lb if (lb > fl or pc < fl) else fl
+            if st_ == fu:
+                st_ = nfu if c <= nfu else nfl
+            else:
+                st_ = nfl if c >= nfl else nfu
+            fu, fl = nfu, nfl
+        pc = c
+    return st_
+
+
+def ladder(levels: list, spot: float) -> list:
+    """Sorted support / resistance levels; ones closer than 0.04 % merged into one (names joined)."""
+    out: list = []
+    for x, nm in sorted((float(x), nm) for x, nm in levels if x):
+        if out and x - out[-1][0] < spot * 0.0004:
+            out[-1] = ((out[-1][0] + x) / 2, out[-1][1] + "/" + nm)
+        else:
+            out.append((x, nm))
+    return out
+
+
+def index_levels(kite, name: str, day: datetime.date, upto: datetime.datetime | None, cache: dict) -> list:
+    """Pivots + CPR (previous day) and the 5-min Supertrend(10,3) of the index, closed candles only."""
+    tok = INDEX[name][2]
+    if "piv" not in cache:
+        d = kite.historical_data(tok, datetime.datetime.combine(day - datetime.timedelta(days=10), datetime.time(9, 15)),
+                                 datetime.datetime.combine(day - datetime.timedelta(days=1), datetime.time(15, 30)), "day")
+        cache["piv"] = pivots(d[-1]["high"], d[-1]["low"], d[-1]["close"]) if d else []
+    out = list(cache["piv"])
+    if "m5" not in cache or upto is None:
+        cache["m5"] = kite.historical_data(tok, datetime.datetime.combine(day - datetime.timedelta(days=6),
+                                                                          datetime.time(9, 15)),
+                                           datetime.datetime.combine(day, datetime.time(15, 30)), "5minute")
+    end = upto or datetime.datetime.now(IST).replace(tzinfo=None)
+    bars = [(c["high"], c["low"], c["close"]) for c in cache["m5"]
+            if c["date"].replace(tzinfo=None) + datetime.timedelta(minutes=5) <= end]
+    v = supertrend(bars)
+    if v:
+        out.append((v, "ST5"))
+    return out
+
+
 def flow_text(f: dict) -> str:
     if "d_ce" not in f:
         return "15-min flow: building history"
@@ -424,57 +497,94 @@ class Engine:
             return ("expiry day after " if self.expiry_day else "after ") + until
         return ""
 
-    def run(self, rows: list[dict], per: dict, prev_per: dict, price, price_now) -> tuple[list, dict, dict]:
-        """price(side, spot) → (label, ts, token, ex, premium); price_now(trade) → premium now."""
+    def close(self, side: str, tr: dict, hm: str, spot: float, p_now: float, lots: int, icon: str, why: str,
+              events: list) -> None:
+        """Book `lots` of an open trade; when none are left the trade is closed and logged."""
+        p_now = round(p_now or 0.0, 2)
+        tr.setdefault("parts", []).append({"time": hm, "prem": p_now, "lots": lots, "why": icon, "spot": spot})
+        tr["lots"] -= lots
+        pnl = (p_now / tr["prem"] - 1) * 100 if tr["prem"] and p_now else 0.0
+        left = tr["lots"]
+        title = f"{icon} {self.name} {side} — {pnl:+.0f}%" + (f" · {lots} of {tr['lots0']} lots" if left else "")
+        lines = [f"{icon} {side} — {self.name} {tr['opt']} · exit {lots} lot{'s' if lots > 1 else ''}",
+                 f"entry {tr['time']} ₹{tr['prem']:g} → now ₹{p_now:g} ({pnl:+.0f}%)",
+                 f"why: {why}", f"index {spot:.1f} (entry {tr['spot']:.1f})"]
+        if left:
+            lines.append(f"riding {left} lot: stop index {'below' if side == 'CE' else 'above'} {tr['stop']:.0f} "
+                         f"({tr['stop_name']})" + (f" · next {tr['target_name']} {tr['target']:.0f}" if tr.get("target")
+                                                  else " · no level left — rides to 15:15"))
+        lines.append("alert only — no order placed")
+        events.append({"kind": "exit", "title": title, "lines": lines})
+        if left:
+            return
+        parts = tr["parts"]
+        n = sum(x["lots"] for x in parts)
+        avg = sum(x["prem"] * x["lots"] for x in parts) / n if n else 0.0
+        for L in self.log:
+            if L["index"] == self.name and L["time"] == tr["time"] and L["side"] == side and not L.get("exit"):
+                L.update(exit=hm, exit_prem=round(avg, 2), exit_pnl=round((avg / tr["prem"] - 1) * 100 if tr["prem"]
+                                                                         else 0.0, 1),
+                         exit_why=icon, exit_spot=spot, peak=tr.get("peak"), parts=parts)
+        del self.st["open"][side]
+
+    def run(self, rows: list[dict], per: dict, prev_per: dict, price, price_now,
+            levels: list | None = None) -> tuple[list, dict, dict]:
+        """price(side, spot) → (label, ts, token, ex, premium); price_now(trade) → premium now;
+        levels: [(value, name)] — pivots, CPR, Supertrend."""
         e, st, now = self.e, self.st, rows[-1]
         hm, spot = now["time"], now["spot"]
         j, f = jump(rows, e), flow(rows, e)
         res, sup = walls(per, spot)
         fut = futures_state(rows)
+        lad = ladder((levels or []) + ([(res, "CE wall")] if res else []) + ([(sup, "PE wall")] if sup else []), spot)
+        touch = spot * 0.0002                              # "near the level": ~5 NIFTY / ~16 SENSEX points
+        buf = spot * cfg(e, "OITR_LEVEL_BUF", 0.05) / 100   # back through a level by this much = reversal
         events = []
 
-        # exits first
+        # exits first: level stop / level targets (lot by lot) / emergency exits
         for side, tr in list(st["open"].items()):
-            why, icon = "", ""
+            sg = 1 if side == "CE" else -1
             p_now = price_now(tr)
             if p_now and tr["prem"]:
                 tr["peak"] = max(tr.get("peak", tr["prem"]), p_now)
-            gain = (p_now / tr["prem"] - 1) * 100 if p_now and tr["prem"] else 0.0
-            peak_gain = (tr.get("peak", tr["prem"]) / tr["prem"] - 1) * 100 if tr["prem"] else 0.0
-            # a with-the-day (STRONG) trade is not closed by a counter-trend flow — only by stop / target /
-            # an opposite OI jump / giving back half of a +20% gain
-            against = f.get("signal") and f["signal"] != side and \
-                (tr.get("tag") != "STRONG" or f["bias"] == ("BULLISH" if f["signal"] == "CE" else "BEARISH"))
-            if (side == "CE" and spot <= tr["stop"]) or (side == "PE" and spot >= tr["stop"]):
-                why, icon = f"index broke the stop {tr['stop']:.0f}", "❌ STOP"
-            elif tr.get("target") and ((side == "CE" and spot >= tr["target"]) or (side == "PE" and spot <= tr["target"])):
-                why, icon = f"index reached the wall {tr['target']:g}", "🎯 TARGET"
-            elif peak_gain >= 20 and gain <= peak_gain / 2:
-                why, icon = f"gave back half of the gain (best was {peak_gain:+.0f}%)", "🔒 BOOK"
-            elif bias_turned(rows, side, tr):
-                why, icon = (f"day bias turned {f['bias']} (was {tr.get('bias', '?')} at entry) — "
-                             f"COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])}"), "🚪 EXIT"
+            if sg * (spot - tr["stop"]) <= 0:
+                first = not tr.get("parts")
+                self.close(side, tr, hm, spot, p_now, tr["lots"], "❌ STOP" if first else "🚪 EXIT",
+                           (f"index broke the stop {tr['stop']:.0f} ({tr['stop_name']})" if first else
+                            f"reversed from {tr['stop_name']} — index back through {tr['stop']:.0f}"), events)
+                continue
+            emergency = ""
+            if bias_turned(rows, side, tr):
+                emergency = (f"day bias turned {f['bias']} (was {tr.get('bias', '?')} at entry) — "
+                             f"COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])}")
             elif j and j["big"] and j["dir"] != side:
-                why, icon = f"OI reversed — {jump_text(j)}", "🚪 EXIT"
-            elif against:
-                why, icon = f"15-min flow turned — {flow_text(f)}", "🚪 EXIT"
-            elif hm >= EXIT_AT:
-                why, icon = "15:15 — day end", "⏰ EXIT"
+                emergency = f"OI reversed — {jump_text(j)}"
             elif tr["prem"] and p_now and p_now <= tr["prem"] * 0.75:
-                why, icon = "premium −25%", "❌ STOP"
-            if why:
-                p_now = round(p_now, 2)
-                pnl = (p_now / tr["prem"] - 1) * 100 if tr["prem"] and p_now else 0.0
-                events.append({"kind": "exit", "title": f"{icon} {self.name} {side} — {pnl:+.0f}%",
-                               "lines": [f"{icon} {side} — {self.name} {tr['opt']}",
-                                         f"entry {tr['time']} ₹{tr['prem']:g} → now ₹{p_now:g} ({pnl:+.0f}%)",
-                                         f"why: {why}", f"index {spot:.1f} (entry {tr['spot']:.1f})",
-                                         "alert only — no order placed"]})
-                for L in self.log:
-                    if L["index"] == self.name and L["time"] == tr["time"] and L["side"] == side and not L.get("exit"):
-                        L.update(exit=hm, exit_prem=p_now, exit_pnl=round(pnl, 1), exit_why=icon, exit_spot=spot,
-                                 peak=tr.get("peak"))
-                del st["open"][side]
+                emergency = "premium −25%"
+            elif hm >= EXIT_AT:
+                emergency = "15:15 — day end"
+            if emergency:
+                self.close(side, tr, hm, spot, p_now, tr["lots"], "⏰ EXIT" if hm >= EXIT_AT and "15:15" in emergency
+                           else "🚪 EXIT", emergency, events)
+                continue
+            if tr.get("target") and sg * (spot - tr["target"]) >= -touch:
+                lvl, name = tr["target"], tr["target_name"]
+                tr["stop"], tr["stop_name"] = lvl - sg * buf, name          # a reversal from this level ends the ride
+                nxt = [(x, nm) for x, nm in lad if sg * (x - lvl) > 2 * touch]
+                nxt.sort(key=lambda v: sg * v[0])
+                tr["target"], tr["target_name"] = (nxt[0] if nxt else (None, ""))
+                if tr["lots"] == tr["lots0"] and tr["lots0"] > 1:
+                    self.close(side, tr, hm, spot, p_now, 1, "💰 LOT 1", f"index reached {name} {lvl:.0f}", events)
+                elif tr["lots0"] == 1:
+                    self.close(side, tr, hm, spot, p_now, 1, "💰 TARGET", f"index reached {name} {lvl:.0f}", events)
+                else:
+                    gain = (p_now / tr["prem"] - 1) * 100 if p_now and tr["prem"] else 0.0
+                    events.append({"kind": "info", "title": f"📈 {self.name} {side} riding — passed {name}",
+                                   "lines": [f"📈 {side} — {self.name} {tr['opt']} passed {name} {lvl:.0f} ({gain:+.0f}%)",
+                                             f"stop now index {'below' if side == 'CE' else 'above'} {tr['stop']:.0f}"
+                                             + (f" · next {tr['target_name']} {tr['target']:.0f}" if tr.get("target")
+                                                else " · no level left — rides to 15:15"),
+                                             "alert only — no order placed"]})
 
         # new alerts
         cand = []
@@ -484,9 +594,12 @@ class Engine:
             cand.append(("FLOW", f["signal"], f))
         blocked_note = (j or {}).get("blocked") or f.get("blocked")
         for kind, side, src in cand:
+            other = "PE" if side == "CE" else "CE"
             why_not = self.window_ok(hm)
             if not why_not and side in st["open"]:
                 why_not = f"{side} already open"
+            if not why_not and other in st["open"]:
+                why_not = f"{other} open — exits come from its levels"
             cool = cfg(e, "OITR_JUMP_COOLDOWN", 10) if kind == "JUMP" else cfg(e, "OITR_COOLDOWN", 45)
             last = st.get(f"last_{kind}_{side}")
             if not why_not and last and mins(last, hm) < cool:
@@ -494,8 +607,14 @@ class Engine:
             wall = res if side == "CE" else sup
             if not why_not and wall and abs(wall - spot) / spot * 100 < cfg(e, "OITR_WALL_PCT", 0.15):
                 why_not = f"at the {'resistance' if side == 'CE' else 'support'} wall {wall:g}"
+            sg = 1 if side == "CE" else -1
+            behind = sorted([(x, nm) for x, nm in lad if sg * (spot - x) > touch], key=lambda v: -sg * v[0])
+            ahead = sorted([(x, nm) for x, nm in lad if sg * (x - spot) >= spot * cfg(e, "OITR_T1_MIN", 0.1) / 100],
+                           key=lambda v: sg * v[0])
+            if not why_not and not ahead:
+                why_not = "no level ahead to take profit at"
             if why_not:
-                if why_not not in ("cooldown",) and not why_not.endswith("already open"):
+                if why_not != "cooldown" and "open" not in why_not:
                     print(f"  {self.name} {kind} {side} skipped: {why_not}")
                 continue
             if kind == "JUMP":
@@ -509,56 +628,48 @@ class Engine:
                 ("d_pe" in f and (f["d_pe"] - f["d_ce"] > 0) == (side == "CE"))
             tag = "STRONG" if flow_ok and day_ok else "AGAINST DAY" if f["bias"] != "NEUTRAL" and not day_ok \
                 else "EARLY"
-            other = "PE" if side == "CE" else "CE"
-            if tag == "AGAINST DAY" and st["open"].get(other, {}).get("tag") == "STRONG":
-                print(f"  {self.name} {kind} {side} skipped: against the day while a STRONG {other} is open")
-                continue
             opt, ts, tok, ex, prem = price(side, spot)
-            target = res if side == "CE" else sup
-            gap_ = spot * cfg(e, "OITR_STOP_PCT", 0.1) / 100          # stop at least this far, so noise does not hit it
-            sw = src.get("swing") or spot
-            stop = min(sw, spot - gap_) if side == "CE" else max(sw, spot + gap_)
             prem = round(prem, 2)
+            # stop: the nearest level behind the entry, minus the buffer, and at least OITR_STOP_PCT away
+            min_gap = spot * cfg(e, "OITR_STOP_PCT", 0.1) / 100
+            if behind:
+                stop, stop_name = behind[0][0] - sg * buf, behind[0][1]
+                if sg * (spot - stop) < min_gap:
+                    stop = spot - sg * min_gap
+            else:
+                sw = src.get("swing") or spot
+                stop, stop_name = (min(sw, spot - min_gap) if side == "CE" else max(sw, spot + min_gap)), "swing"
+            lots0 = int(cfg(e, "OITR_LOTS", 2))
+            t1, t1n = ahead[0]
             icon = "⚡" if kind == "JUMP" else ("🟢" if side == "CE" else "🔴")
-            lines = [f"{icon} BUY {side} — {self.name} {opt} @ ₹{prem:g}  [{tag}]",
+            lines = [f"{icon} BUY {side} — {self.name} {opt} @ ₹{prem:g}  [{tag}] · {lots0} lots",
                      f"type: {mtype}" + (f" {loc}" if loc else "") + (f" · {fut}" if fut else ""),
                      f"why: {jump_text(src) if kind == 'JUMP' else flow_text(src)}",
                      (f"15-min: {flow_text(f)}" if kind == "JUMP" else
                       f"day: {f['bias']} · CE chg {lakh(now['ce_chg'])} · PE chg {lakh(now['pe_chg'])} lots · "
                       f"COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])}"),
-                     f"stop: index {'below' if side == 'CE' else 'above'} {stop:.0f}"
+                     f"stop: index {'below' if side == 'CE' else 'above'} {stop:.0f} ({stop_name})"
                      + (f" · premium ₹{prem * 0.75:.1f} (−25%)" if prem else ""),
-                     f"target: {'resistance' if side == 'CE' else 'support'} {target:g}" if target
-                     else "target: +30% on the premium",
+                     f"lot 1: book at {t1n} {t1:.0f} · lot 2 rides: "
+                     + (" → ".join(f"{nm} {x:.0f}" for x, nm in ahead[1:3]) or "to 15:15")
+                     + " (exit if it reverses from a level)",
                      f"suggestion: {suggest(side, kind, mtype, fut, tag, dist)}",
                      "alert only — no order placed"]
             if kind == "JUMP":
                 lines.insert(4, f"day: {f['bias']} · CE chg {lakh(now['ce_chg'])} · PE chg {lakh(now['pe_chg'])} "
                                 f"lots · COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])}")
-            # an opposite open alert is closed by this one
-            if other in st["open"]:
-                tr = st["open"].pop(other)
-                p_now = round(price_now(tr), 2)
-                pnl = (p_now / tr["prem"] - 1) * 100 if tr["prem"] and p_now else 0.0
-                events.append({"kind": "exit", "title": f"🔄 {self.name} {other} — {pnl:+.0f}%",
-                               "lines": [f"🔄 EXIT {other} — {self.name} {tr['opt']}",
-                                         f"entry {tr['time']} ₹{tr['prem']:g} → now ₹{p_now:g} ({pnl:+.0f}%)",
-                                         f"why: reversal — new BUY {side} alert", "alert only — no order placed"]})
-                for L in self.log:
-                    if L["index"] == self.name and L["time"] == tr["time"] and L["side"] == other and not L.get("exit"):
-                        L.update(exit=hm, exit_prem=p_now, exit_pnl=round(pnl, 1), exit_why="🔄 EXIT", exit_spot=spot,
-                                 peak=tr.get("peak"))
-            st["open"][side] = {"time": hm, "spot": spot, "stop": stop, "target": target, "opt": opt, "ts": ts,
-                                "token": tok, "ex": ex, "prem": prem, "tag": tag, "bias": f["bias"]}
+            st["open"][side] = {"time": hm, "spot": spot, "stop": stop, "stop_name": stop_name, "target": t1,
+                                "target_name": t1n, "opt": opt, "ts": ts, "token": tok, "ex": ex, "prem": prem,
+                                "tag": tag, "bias": f["bias"], "lots": lots0, "lots0": lots0}
             st[f"last_{kind}_{side}"] = hm
-            self.log.append({"lot": self.lot, "index": self.name, "time": hm, "kind": kind, "side": side, "tag": tag,
-                             "type": mtype,
+            self.log.append({"lot": self.lot, "lots0": lots0, "index": self.name, "time": hm, "kind": kind,
+                             "side": side, "tag": tag, "type": mtype,
                              "opt": opt, "ts": ts, "token": tok, "ex": ex, "prem": prem, "spot": spot})
             events.append({"kind": "alert", "alert": kind, "side": side, "tag": tag,
                            "title": f"{icon} {self.name} BUY {side} — {'OI jump' if kind == 'JUMP' else '15-min OI flow'}",
                            "lines": lines})
             break                                        # one alert per index per minute
-        info = {"j": j, "f": f, "res": res, "sup": sup, "fut": fut, "blocked": blocked_note}
+        info = {"j": j, "f": f, "res": res, "sup": sup, "fut": fut, "blocked": blocked_note, "ladder": lad}
         return events, info, st
 
 
@@ -617,26 +728,30 @@ def day_report(log: list, day: datetime.date, ranges: dict) -> str:
     out, total, won, lost = [], 0.0, [], []
     for i, L in enumerate(log, 1):
         ent, lot = L.get("prem") or 0.0, L.get("lot") or 1
+        n0 = L.get("lots0") or 1
         if L.get("exit"):
             ex = L.get("exit_prem") or 0.0
-            rs = (ex - ent) * lot if ent and ex else 0.0
+            parts = L.get("parts") or [{"time": L["exit"], "prem": ex, "lots": n0, "why": L.get("exit_why", ""),
+                                        "spot": L.get("exit_spot") or L["spot"]}]
+            rs = sum((x["prem"] - ent) * lot * x["lots"] for x in parts if x["prem"]) if ent else 0.0
             pct = (ex / ent - 1) * 100 if ent and ex else 0.0
             held = mins(L["time"], L["exit"])
             mv = (L.get("exit_spot") or L["spot"]) - L["spot"]
             against = (mv > 0) == (L["side"] == "PE") and mv != 0
             best = ""
             if L.get("peak") and ent and L["peak"] > ex * 1.02:
-                best = f" (best ₹{round(L['peak'], 2):g}, {(L['peak'] / ent - 1) * 100:+.0f}%)"
-            out.append(f"{i}. {L['time']} {L['index']} {L['opt']} [{L['tag']}]\n"
-                       f"   in ₹{ent:g} · index {L['spot']:,.0f}\n"
-                       f"   out {L['exit']} {L['exit_why']} ₹{ex:g}{best}\n"
+                best = f" · best ₹{round(L['peak'], 2):g} ({(L['peak'] / ent - 1) * 100:+.0f}%)"
+            outs = "\n".join(f"   out {x['time']} {x['why']} ₹{x['prem']:g} ×{x['lots']} "
+                             f"({(x['prem'] / ent - 1) * 100 if ent and x['prem'] else 0:+.0f}%)" for x in parts)
+            out.append(f"{i}. {L['time']} {L['index']} {L['opt']} [{L['tag']}] ×{n0} lot{'s' if n0 > 1 else ''}\n"
+                       f"   in ₹{ent:g} · index {L['spot']:,.0f}\n{outs}{best}\n"
                        f"   held {held // 60}h {held % 60}m · index {mv:+.0f}{' against' if against else ''} · "
-                       f"{pct:+.0f}% · {'+' if rs >= 0 else '−'}₹{abs(rs):,.0f}")
+                       f"avg {pct:+.0f}% · {'+' if rs >= 0 else '−'}₹{abs(rs):,.0f}")
             total += rs
             (won if rs > 0 else lost).append(rs)
         else:
             out.append(f"{i}. {L['time']} {L['index']} {L['opt']} [{L['tag']}] in ₹{ent:g} · still open")
-    head = [f"📋 OI trend report {day:%d %b} — 1 lot each"]
+    head = [f"📋 OI trend report {day:%d %b} — per alert lots as shown"]
     for n, (hi, lo, cl) in ranges.items():
         head.append(f"{n}: high {hi:,.1f} · low {lo:,.1f} · close {cl:,.1f}")
     if not log:
@@ -646,7 +761,8 @@ def day_report(log: list, day: datetime.date, ranges: dict) -> str:
     tags = {}
     for L in log:
         if L.get("exit") and L.get("prem") and L.get("exit_prem"):
-            tags.setdefault(L["tag"], []).append((L["exit_prem"] - L["prem"]) * (L.get("lot") or 1))
+            tags.setdefault(L["tag"], []).append((L["exit_prem"] - L["prem"]) * (L.get("lot") or 1)
+                                                 * (L.get("lots0") or 1))
     by_tag = " · ".join(f"{t} {len(v)}: {'+' if sum(v) >= 0 else '−'}₹{abs(sum(v)):,.0f}" for t, v in tags.items())
     return ("\n".join(head + [foot, by_tag]) + "\n\n" + "\n\n".join(out) +
             "\n\npremiums = live prices at alert / exit; no brokerage or slippage")
@@ -812,8 +928,15 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
                 except Exception:
                     return 0.0
 
+            cache = {"piv": [tuple(x) for x in st["piv"]]} if st.get("piv_day") == str(today) and st.get("piv") else {}
+            try:
+                lv = index_levels(kite, name, today, None, cache)
+                st["piv"], st["piv_day"] = cache.get("piv", []), str(today)
+            except Exception as ex_:
+                print(f"[{hm}] {name}: levels n/a ({ex_!r})")
+                lv = [tuple(x) for x in st.get("piv", [])]
             eng = Engine(name, e, st, log, step, bool(all_exps) and all_exps[0] == str(today), lot)
-            evs, info, _ = eng.run(rows, per, prev_per, price, price_now)
+            evs, info, _ = eng.run(rows, per, prev_per, price, price_now, lv)
             all_events[name], infos[name], nows[name] = evs, info, row
             j = info["j"]
             print(f"[{hm}] {summary_line(name, row, info)} · {info['fut']}"
@@ -940,7 +1063,9 @@ def replay(e: dict, day_s: str) -> None:
                         return _d["cum"][key]["ltp"]
                 return 0.0
 
-            evs, info, _ = engines[nm].run(d["rows"], per, d["prev_per"], price, price_now)
+            lv = index_levels(kite, nm, day, datetime.datetime.combine(day, datetime.datetime.strptime(hm, "%H:%M").time()),
+                              d.setdefault("lvcache", {}))
+            evs, info, _ = engines[nm].run(d["rows"], per, d["prev_per"], price, price_now, lv)
             d["prev_per"] = {k: v["oi"] for k, v in per.items()}
             jj = info["j"]
             if jj and "09:30" <= hm <= "15:00":
