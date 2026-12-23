@@ -327,15 +327,19 @@ def flow(rows: list[dict], e: dict) -> dict:
 def bias_turned(rows: list[dict], side: str, tr: dict) -> bool:
     """Exit when the day bias moves away from the trade for 2 scans in a row on the same strike set (a strike
     re-centre is not a market change). A trade entered with the bias (BULLISH for CE) exits when it is no longer
-    that; a trade entered without it exits only when the bias turns fully against it."""
+    that; a NEUTRAL-entry trade exits when the bias turns fully against it; an AGAINST DAY trade (bias already
+    against at entry) is left to its levels."""
     same = same_set(rows)
     if len(same) < 3 or any(rows[-i] is not same[-i] for i in (1, 2, 3)):
         return False                                       # needs 3 scans on the current strike set
     want = "BULLISH" if side == "CE" else "BEARISH"
     opposite = "BEARISH" if side == "CE" else "BULLISH"
     last2 = [bias(r["ce_chg"], r["pe_chg"])[0] for r in same[-2:]]
-    if tr.get("bias", want if tr.get("tag") == "STRONG" else "") == want:
+    entry = tr.get("bias", want if tr.get("tag") == "STRONG" else "")
+    if entry == want:
         return all(b != want for b in last2)
+    if entry == opposite:
+        return False                                       # entered against the day: the bias has not changed
     return all(b == opposite for b in last2)
 
 
