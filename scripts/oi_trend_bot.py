@@ -1063,8 +1063,15 @@ def replay(e: dict, day_s: str) -> None:
                         return _d["cum"][key]["ltp"]
                 return 0.0
 
-            lv = index_levels(kite, nm, day, datetime.datetime.combine(day, datetime.datetime.strptime(hm, "%H:%M").time()),
-                              d.setdefault("lvcache", {}))
+            try:
+                lv = index_levels(kite, nm, day,
+                                  datetime.datetime.combine(day, datetime.datetime.strptime(hm, "%H:%M").time()),
+                                  d.setdefault("lvcache", {}))
+            except Exception as ex_:
+                if not d.get("lv_err"):
+                    print(f"{nm}: levels n/a ({ex_!r}) — OI walls only")
+                d["lv_err"] = True
+                lv = []
             evs, info, _ = engines[nm].run(d["rows"], per, d["prev_per"], price, price_now, lv)
             d["prev_per"] = {k: v["oi"] for k, v in per.items()}
             jj = info["j"]
