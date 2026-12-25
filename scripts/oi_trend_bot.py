@@ -34,6 +34,12 @@ Exits — OITR_LOTS (2) lots per alert, on a ladder of index levels: previous-da
             = reversal → 🚪 EXIT; no level left → rides to 15:15
   emergency (all lots): 🚪 day bias turned away (2 scans, same strike set) · 🚪 opposite ⚡ OI jump ·
             ❌ premium −25% · ⏰ 15:15. No opposite alert while a trade is open.
+  OI against: the 15-min flow points the other way on OITR_AGAINST_SCANS (3) fresh OI updates in a row, the
+            index moves against the trade and the premium is below where that run started → ✂️ HALF: book half
+            and pull the stop to the nearest level (or the entry, in profit) behind the price; after lot 1 / a
+            second time → 🚪 EXIT the rest. OITR_AGAINST_SCANS=0 turns it off.
+  Kite safety stop: −30 % at entry; after lot 1 and each level passed it trails to OITR_TRAIL_SL (8) % under
+            the premium there, not below the buy price, always under the current price.
 Orders (OITR_AUTO_TRADE=1 in .env; off by default — alerts only):
   each BUY alert buys as many lots as the funds cover, up to OITR_LOTS (2), of the alert's option, LIMIT just above the ask (cancelled if not
   filled in 8 s), product OITR_PRODUCT (MIS); a stop-loss SELL in Kite OITR_SAFETY_SL (30) % below the fill is
@@ -551,6 +557,7 @@ class Engine:
         touch = spot * 0.0002                              # "near the level": ~5 NIFTY / ~16 SENSEX points
         buf = spot * cfg(e, "OITR_LEVEL_BUF", 0.05) / 100   # back through a level by this much = reversal
         events = []
+        fr = fresh(same_set(rows))
 
         # exits first: level stop / level targets (lot by lot) / emergency exits
         for side, tr in list(st["open"].items()):
@@ -577,6 +584,34 @@ class Engine:
             if emergency:
                 self.close(side, tr, hm, spot, p_now, tr["lots"], "⏰ EXIT" if hm >= EXIT_AT and "15:15" in emergency
                            else "🚪 EXIT", emergency, events)
+                continue
+            # recent OI running against the trade: the 15-min flow points the other way on N fresh OI scans in a
+            # row, the index is moving against it and the premium is lower than when the run started →
+            # first time: book half and pull the stop to the nearest level behind the price; again: exit the rest
+            if fr and fr[-1] is now:
+                if f.get("dir") and f["dir"] != side:
+                    if not tr.get("against_n"):
+                        tr["against_p"] = p_now or tr["prem"]
+                    tr["against_n"] = tr.get("against_n", 0) + 1
+                else:
+                    tr["against_n"] = 0
+            n_need = int(cfg(e, "OITR_AGAINST_SCANS", 3))
+            if n_need and tr.get("against_n", 0) >= n_need and sg * f.get("d_spot", 0) < 0 \
+                    and p_now and p_now < tr.get("against_p", tr["prem"]):
+                why = (f"OI running against the trade for {tr['against_n']} OI updates — {flow_text(f)} · "
+                       f"premium ₹{tr['against_p']:g} → ₹{p_now:g}")
+                tr["against_n"] = 0
+                if tr["lots"] > 1 and not tr.get("parts"):
+                    near = [(x, nm) for x, nm in lad if sg * (spot - x) > touch and sg * (x - tr["stop"]) > 0]
+                    if sg * (spot - tr["spot"]) > touch + buf:      # in profit: the entry is a candidate too
+                        near.append((tr["spot"], "entry"))
+                    if near:                                        # the nearest one behind the price
+                        lvl, nm = max(near) if side == "CE" else min(near)
+                        tr["stop"], tr["stop_name"] = lvl - sg * buf, nm
+                    self.close(side, tr, hm, spot, p_now, (tr["lots"] + 1) // 2, "✂️ HALF",
+                               why + f" — stop pulled to {tr['stop_name']} {tr['stop']:.0f}", events)
+                else:
+                    self.close(side, tr, hm, spot, p_now, tr["lots"], "🚪 EXIT", why, events)
                 continue
             if tr.get("target") and sg * (spot - tr["target"]) >= -touch:
                 lvl, name = tr["target"], tr["target_name"]
@@ -931,7 +966,10 @@ def trail_price(e: dict, pos: dict, p_now: float) -> float:
     """Kite safety stop after a level is reached: OITR_TRAIL_SL (8) % under the premium at that level,
     never below the buy price (break-even) and never lower than before."""
     pct = cfg(e, "OITR_TRAIL_SL", 8)
-    return max(pos.get("trail", 0.0), pos["fill"], tick((p_now or 0) * (1 - pct / 100)))
+    if not p_now:
+        return pos.get("trail", 0.0) or tick(pos["fill"] * 0.7)
+    want = max(pos.get("trail", 0.0), pos["fill"], p_now * (1 - pct / 100))
+    return tick(min(want, p_now * 0.97))           # a SELL stop must sit under the price, or it fires at once
 
 
 def place_stop(kite: KiteConnect, tr: dict, trig: float) -> str:
