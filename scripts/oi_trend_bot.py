@@ -960,6 +960,71 @@ def sell_trade(kite: KiteConnect, tr: dict, lots: int, final: bool, pending: lis
     return txt
 
 
+def sync_manual(kite: KiteConnect, state: dict, names: list, hm: str, spots: dict) -> list:
+    """A bot position closed outside the bot (sold by hand in Kite, or the Kite safety stop filled):
+    cancel its safety stop, close the trade in the bot's state and log, so the next alert can trade.
+    A part sold by hand: the bot's qty and the safety stop follow the position. → [(title, lines)]."""
+    out = []
+    held = [(n, side, tr) for n in names for side, tr in state.get(n, {}).get("open", {}).items()
+            if (tr.get("pos") or {}).get("qty", 0) > 0]
+    if not held:
+        return out
+    net = {(p["tradingsymbol"], p["product"]): int(p["quantity"]) for p in kite.positions().get("net", [])}
+    orders = None
+    for name, side, tr in held:
+        pos = tr["pos"]
+        have = max(0, net.get((tr["ts"], pos["product"]), 0))
+        if have >= pos["qty"]:
+            continue
+        if orders is None:
+            orders = kite.orders()
+        sl_hit = any(str(o.get("order_id")) == str(pos.get("sl_oid")) and o.get("status") == "COMPLETE"
+                     for o in orders)
+        sells = [o for o in orders if o.get("tradingsymbol") == tr["ts"] and o.get("transaction_type") == "SELL"
+                 and o.get("status") == "COMPLETE" and (o.get("tag") != "oitrend" or sl_hit)]
+        q = sum(int(o.get("filled_quantity") or 0) for o in sells)
+        px = sum(float(o.get("average_price") or 0) * int(o.get("filled_quantity") or 0) for o in sells) / q if q \
+            else float(kite.ltp([f"{tr['ex']}:{tr['ts']}"])[f"{tr['ex']}:{tr['ts']}"]["last_price"])
+        px = round(px, 2)
+        icon = "🛟 KITE SL" if sl_hit else "✋ MANUAL"
+        sold = pos["qty"] - have
+        pnl = (px / tr["prem"] - 1) * 100 if tr.get("prem") else 0.0
+        if have == 0:                                      # all gone: close the trade
+            if pos.get("sl_oid") and not sl_hit:
+                try:
+                    kite.cancel_order(variety=kite.VARIETY_REGULAR, order_id=pos["sl_oid"])
+                except Exception:
+                    pass
+            pos.update(qty=0, sl_oid=None)
+            parts = tr.setdefault("parts", []) + [{"time": hm, "prem": px, "lots": tr.get("lots", 1), "why": icon,
+                                                   "spot": spots.get(name, tr["spot"])}]
+            n = sum(x["lots"] for x in parts)
+            avg = sum(x["prem"] * x["lots"] for x in parts) / n if n else px
+            for L in state.get("_log", []):
+                if L["index"] == name and L["time"] == tr["time"] and L["side"] == side and not L.get("exit"):
+                    L.update(exit=hm, exit_prem=round(avg, 2), exit_pnl=round((avg / tr["prem"] - 1) * 100, 1)
+                             if tr.get("prem") else 0.0, exit_why=icon, exit_spot=spots.get(name, tr["spot"]),
+                             peak=tr.get("peak"), parts=parts)
+            del state[name]["open"][side]
+            state["_pending_sells"] = [x for x in state.get("_pending_sells", []) if x["ts"] != tr["ts"]]
+            out.append((f"{icon} {name} {side} closed — {pnl:+.0f}%",
+                        [f"{icon} {side} — {name} {tr['opt']}: position closed outside the bot ({sold} qty)",
+                         f"entry {tr['time']} ₹{tr['prem']:g} → ₹{px:g} ({pnl:+.0f}%)",
+                         "bot trade closed · safety stop cancelled · next alert can trade"]))
+        else:                                              # part sold by hand: follow the position
+            pos["qty"] = have
+            txt = f"bot now holds {have}"
+            if pos.get("sl_oid"):
+                try:
+                    kite.modify_order(variety=kite.VARIETY_REGULAR, order_id=pos["sl_oid"], quantity=have)
+                    txt += f" · safety stop set to {have}"
+                except Exception as ex_:
+                    txt += f" · ⚠️ safety stop qty not changed ({ex_})"
+            out.append((f"✋ {name} {side} — {sold} sold by hand",
+                        [f"✋ {side} — {name} {tr['opt']}: {sold} qty sold outside the bot @ ~₹{px:g}", txt]))
+    return out
+
+
 def do_orders(kite: KiteConnect, e: dict, state: dict, all_events: dict, lots_of: dict, hm: str) -> None:
     """OITR_AUTO_TRADE=1: place / close real orders for this minute's alerts and exits."""
     product = "NRML" if (e.get("OITR_PRODUCT") or "MIS").upper() == "NRML" else "MIS"
@@ -1033,6 +1098,14 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
             print(f"[{hm}] market closed today")
             return
     all_events, infos, nows, lots_of = {}, {}, {}, {}
+    if e.get("OITR_AUTO_TRADE", "0") == "1" and not a.dry_run:
+        try:
+            for title, lines in sync_manual(kite, state, names, hm,
+                                            {n: float(spots[INDEX[n][1]]["last_price"]) for n in names}):
+                print("\n".join(lines))
+                push(topic, title, "\n".join(lines))
+        except Exception as ex_:
+            print(f"[{hm}] position check failed — {ex_!r}")
     for name in names:
         try:
             ex = INDEX[name][0]
