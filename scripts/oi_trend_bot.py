@@ -41,6 +41,11 @@ Exits — OITR_LOTS (2) lots per alert, on a ladder of index levels: previous-da
   fresh 5-min flow: only the newest OI (day totals now vs OITR_FRESH_MIN 5 min ago): the side against the trade
             added ≥ OITR_FRESH_PCT (0.25) % of the OI more than the trade's side, ≥ OITR_FRESH_RATIO (1.5) × it,
             and the ATM premium of the trade's side fell → the same ✂️ HALF / 🚪 EXIT. OITR_FRESH_MIN=0 = off.
+  🔁 re-entry: after an exit in profit (not a stop, not 15:15) the bot waits — no time limit, only the data — for
+            the index to go back through the level that ended the ride, with the day bias still the same way,
+            the 15-min flow not against, the fresh 5-min OI not against and the premium rising; then it buys
+            again (new ATM, lots by funds × OITR_REENTRY_SIZE (1), no cooldown). At most OITR_REENTRY_MAX (2) per
+            trend; a stop or any other new trade ends the trend. OITR_REENTRY=0 turns it off.
   Kite safety stop: −30 % at entry; after lot 1 and each level passed it trails to OITR_TRAIL_SL (8) % under
             the premium there, not below the buy price, always under the current price.
 Orders (OITR_AUTO_TRADE=1 in .env; off by default — alerts only):
@@ -339,6 +344,18 @@ def flow(rows: list[dict], e: dict) -> dict:
     return out
 
 
+def fresh5(rows: list[dict], e: dict) -> tuple[dict | None, float, float]:
+    """The newest OI: day totals now vs OITR_FRESH_MIN (5) min ago on the same strike set → (past row, Δcalls, Δputs)."""
+    now, fmin = rows[-1], cfg(e, "OITR_FRESH_MIN", 5) or 5
+    past = None
+    for r in same_set(rows)[:-1]:
+        if mins(r["time"], now["time"]) >= fmin:
+            past = r
+    if past is None or mins(past["time"], now["time"]) > fmin + 3:
+        return None, 0.0, 0.0
+    return past, now["ce_chg"] - past["ce_chg"], now["pe_chg"] - past["pe_chg"]
+
+
 def bias_turned(rows: list[dict], side: str, tr: dict) -> bool:
     """Exit when the day bias moves away from the trade for 2 scans in a row on the same strike set (a strike
     re-centre is not a market change). A trade entered with the bias (BULLISH for CE) exits when it is no longer
@@ -540,6 +557,16 @@ class Engine:
         parts = tr["parts"]
         n = sum(x["lots"] for x in parts)
         avg = sum(x["prem"] * x["lots"] for x in parts) / n if n else 0.0
+        # 🔁 re-entry armed after a profit exit (never after a stop or 15:15): the trend may resume through the
+        # level that ended the ride — the nearest level at / beyond the exit price in the trade's direction
+        e, sg = self.e, (1 if side == "CE" else -1)
+        count = tr.get("reentries", 0)
+        if tr["prem"] and avg > tr["prem"] and icon not in ("❌ STOP", "⏰ EXIT") \
+                and count < int(cfg(e, "OITR_REENTRY_MAX", 2)) and e.get("OITR_REENTRY", "1") == "1":
+            lv = [(x, nm) for x, nm in getattr(self, "lad", []) if sg * (x - spot) >= 0 and abs(x - spot) <= spot * 0.002]
+            lvl, nm = (min(lv, key=lambda v: abs(v[0] - spot)) if lv else (spot, "exit price"))
+            self.st.setdefault("reentry", {})[side] = {"trig": lvl, "name": nm, "count": count + 1,
+                                                       "exit": icon, "at": hm}
         for L in self.log:
             if L["index"] == self.name and L["time"] == tr["time"] and L["side"] == side and not L.get("exit"):
                 L.update(exit=hm, exit_prem=round(avg, 2), exit_pnl=round((avg / tr["prem"] - 1) * 100 if tr["prem"]
@@ -557,6 +584,7 @@ class Engine:
         res, sup = walls(per, spot)
         fut = futures_state(rows)
         lad = ladder((levels or []) + ([(res, "CE wall")] if res else []) + ([(sup, "PE wall")] if sup else []), spot)
+        self.lad = lad
         touch = spot * 0.0002                              # "near the level": ~5 NIFTY / ~16 SENSEX points
         buf = spot * cfg(e, "OITR_LEVEL_BUF", 0.05) / 100   # back through a level by this much = reversal
         events = []
@@ -647,7 +675,8 @@ class Engine:
                 nxt.sort(key=lambda v: sg * v[0])
                 tr["target"], tr["target_name"] = (nxt[0] if nxt else (None, ""))
                 if tr["lots"] == tr["lots0"] and tr["lots0"] > 1:
-                    self.close(side, tr, hm, spot, p_now, 1, "💰 LOT 1", f"index reached {name} {lvl:.0f}", events)
+                    self.close(side, tr, hm, spot, p_now, (tr["lots0"] + 1) // 2, "💰 LOT 1",
+                               f"index reached {name} {lvl:.0f}", events)     # half, as the orders do
                 elif tr["lots0"] == 1:
                     self.close(side, tr, hm, spot, p_now, 1, "💰 TARGET", f"index reached {name} {lvl:.0f}", events)
                 else:
@@ -667,6 +696,30 @@ class Engine:
         if f.get("signal"):
             cand.append(("FLOW", f["signal"], f))
         blocked_note = (j or {}).get("blocked") or f.get("blocked")
+        for side, rec in list(st.get("reentry", {}).items()):
+            other, sg = ("PE" if side == "CE" else "CE"), (1 if side == "CE" else -1)
+            if self.window_ok(hm):                               # no time limit — only the day's entry window
+                continue
+            if st["open"] or sg * (spot - rec["trig"]) < touch:
+                continue                                         # a trade is open / not back through the level
+            want = "BULLISH" if side == "CE" else "BEARISH"
+            pk = "ce_prem" if side == "CE" else "pe_prem"
+            back = [r for r in rows[:-1] if mins(r["time"], hm) >= 3]
+            past, d_ce, d_pe = fresh5(rows, e)
+            opp, mine = (d_pe, d_ce) if side == "PE" else (d_ce, d_pe)
+            need = (now["ce_oi"] + now["pe_oi"]) * cfg(e, "OITR_FRESH_PCT", 0.25) / 100
+            no = ("day bias not " + want if f["bias"] != want else
+                  "15-min flow against" if f.get("dir") == other else
+                  "fresh 5-min OI against" if past is not None and opp - mine >= need
+                  and (mine <= 0 or opp >= cfg(e, "OITR_FRESH_RATIO", 1.5) * mine) else
+                  "premium not rising" if not back or now[pk] <= back[-1][pk] else "")
+            if no:
+                if rec.get("why_not") != no:
+                    print(f"  {self.name} RE-ENTER {side} waiting: {no}")
+                    rec["why_not"] = no
+                continue
+            cand.insert(0, ("REENTRY", side, {"d_ce": f.get("d_ce", 0.0), "d_pe": f.get("d_pe", 0.0),
+                                              "swing": None, "rec": rec}))
         for kind, side, src in cand:
             other = "PE" if side == "CE" else "CE"
             why_not = self.window_ok(hm)
@@ -676,7 +729,7 @@ class Engine:
                 why_not = f"{other} open — exits come from its levels"
             cool = cfg(e, "OITR_JUMP_COOLDOWN", 10) if kind == "JUMP" else cfg(e, "OITR_COOLDOWN", 45)
             last = st.get(f"last_{kind}_{side}")
-            if not why_not and last and mins(last, hm) < cool:
+            if not why_not and last and mins(last, hm) < cool and kind != "REENTRY":
                 why_not = "cooldown"
             wall = res if side == "CE" else sup
             if not why_not and wall and abs(wall - spot) / spot * 100 < cfg(e, "OITR_WALL_PCT", 0.15):
@@ -695,7 +748,7 @@ class Engine:
                 dce, dpe = src["dce"], src["dpe"]
             else:
                 dce, dpe = src["d_ce"], src["d_pe"]
-            mtype = move_type(side, dce, dpe)
+            mtype = move_type(side, dce, dpe) if dce or dpe else "trend resumed"
             loc, dist = where(per, prev_per, side, now["atm"], self.step, spot) if kind == "JUMP" else ("", 0.0)
             day_ok = f["bias"] == ("BULLISH" if side == "CE" else "BEARISH")
             flow_ok = kind == "FLOW" or f.get("dir") == side or \
@@ -714,11 +767,16 @@ class Engine:
                 sw = src.get("swing") or spot
                 stop, stop_name = (min(sw, spot - min_gap) if side == "CE" else max(sw, spot + min_gap)), "swing"
             lots0 = int(cfg(e, "OITR_LOTS", 2))
+            if kind == "REENTRY":
+                lots0 = max(1, round(lots0 * cfg(e, "OITR_REENTRY_SIZE", 1)))
             t1, t1n = ahead[0]
-            icon = "⚡" if kind == "JUMP" else ("🟢" if side == "CE" else "🔴")
+            icon = "⚡" if kind == "JUMP" else "🔁" if kind == "REENTRY" else ("🟢" if side == "CE" else "🔴")
             lines = [f"{icon} BUY {side} — {self.name} {opt} @ ₹{prem:g}  [{tag}] · {lots0} lots",
                      f"type: {mtype}" + (f" {loc}" if loc else "") + (f" · {fut}" if fut else ""),
-                     f"why: {jump_text(src) if kind == 'JUMP' else flow_text(src)}",
+                     (f"why: trend resumed — index back through {src['rec']['name']} {src['rec']['trig']:.0f} after "
+                      f"the {src['rec']['exit']} exit in profit at {src['rec']['at']} (re-entry "
+                      f"{src['rec']['count']} of {int(cfg(e, 'OITR_REENTRY_MAX', 2))})" if kind == "REENTRY" else
+                      f"why: {jump_text(src) if kind == 'JUMP' else flow_text(src)}"),
                      (f"15-min: {flow_text(f)}" if kind == "JUMP" else
                       f"day: {f['bias']} · CE chg {lakh(now['ce_chg'])} · PE chg {lakh(now['pe_chg'])} lots · "
                       f"COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])}"),
@@ -734,13 +792,17 @@ class Engine:
                                 f"lots · COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])}")
             st["open"][side] = {"time": hm, "spot": spot, "stop": stop, "stop_name": stop_name, "target": t1,
                                 "target_name": t1n, "opt": opt, "ts": ts, "token": tok, "ex": ex, "prem": prem,
-                                "tag": tag, "bias": f["bias"], "lots": lots0, "lots0": lots0}
-            st[f"last_{kind}_{side}"] = hm
+                                "tag": tag, "bias": f["bias"], "lots": lots0, "lots0": lots0,
+                                "reentries": src["rec"]["count"] if kind == "REENTRY" else 0}
+            st["reentry"] = {}                           # a new trade starts a new trend
+            if kind != "REENTRY":
+                st[f"last_{kind}_{side}"] = hm
             self.log.append({"lot": self.lot, "lots0": lots0, "index": self.name, "time": hm, "kind": kind,
                              "side": side, "tag": tag, "type": mtype,
                              "opt": opt, "ts": ts, "token": tok, "ex": ex, "prem": prem, "spot": spot})
             events.append({"kind": "alert", "alert": kind, "side": side, "tag": tag, "tr": st["open"][side],
-                           "title": f"{icon} {self.name} BUY {side} — {'OI jump' if kind == 'JUMP' else '15-min OI flow'}",
+                           "title": f"{icon} {self.name} BUY {side} — " + ("OI jump" if kind == "JUMP" else
+                                    "RE-ENTER, trend resumed" if kind == "REENTRY" else "15-min OI flow"),
                            "lines": lines})
             break                                        # one alert per index per minute
         info = {"j": j, "f": f, "res": res, "sup": sup, "fut": fut, "blocked": blocked_note, "ladder": lad}
@@ -931,7 +993,7 @@ def buy_trade(kite: KiteConnect, e: dict, tr: dict, lot: int, product: str) -> s
         ask = float(((q.get("depth") or {}).get("sell") or [{}])[0].get("price") or 0)
         ref = max(ask, float(q.get("last_price") or 0))
         price = tick(ref * 1.005)
-        cap = int(cfg(e, "OITR_LOTS", 2))
+        cap = int(tr.get("lots0") or cfg(e, "OITR_LOTS", 2))
         try:                                             # as many lots as the funds cover, up to OITR_LOTS
             m = kite.margins(segment="equity")
             avail = float(m.get("net") or m.get("available", {}).get("live_balance") or 0)
