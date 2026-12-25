@@ -38,6 +38,9 @@ Exits — OITR_LOTS (2) lots per alert, on a ladder of index levels: previous-da
             index moves against the trade and the premium is below where that run started → ✂️ HALF: book half
             and pull the stop to the nearest level (or the entry, in profit) behind the price; after lot 1 / a
             second time → 🚪 EXIT the rest. OITR_AGAINST_SCANS=0 turns it off.
+  fresh 5-min flow: only the newest OI (day totals now vs OITR_FRESH_MIN 5 min ago): the side against the trade
+            added ≥ OITR_FRESH_PCT (0.25) % of the OI more than the trade's side, ≥ OITR_FRESH_RATIO (1.5) × it,
+            and the ATM premium of the trade's side fell → the same ✂️ HALF / 🚪 EXIT. OITR_FRESH_MIN=0 = off.
   Kite safety stop: −30 % at entry; after lot 1 and each level passed it trails to OITR_TRAIL_SL (8) % under
             the premium there, not below the buy price, always under the current price.
 Orders (OITR_AUTO_TRADE=1 in .env; off by default — alerts only):
@@ -596,11 +599,35 @@ class Engine:
                 else:
                     tr["against_n"] = 0
             n_need = int(cfg(e, "OITR_AGAINST_SCANS", 3))
+            why = ""
             if n_need and tr.get("against_n", 0) >= n_need and sg * f.get("d_spot", 0) < 0 \
                     and p_now and p_now < tr.get("against_p", tr["prem"]):
                 why = (f"OI running against the trade for {tr['against_n']} OI updates — {flow_text(f)} · "
                        f"premium ₹{tr['against_p']:g} → ₹{p_now:g}")
                 tr["against_n"] = 0
+            # fresh 5-min flow: only the newest OI (day totals now vs OITR_FRESH_MIN ago, same strike set). The side
+            # against the trade (puts for a PE, calls for a CE) added ≥ OITR_FRESH_PCT % of the OI more than the
+            # trade's side and ≥ OITR_FRESH_RATIO × it, and the ATM premium of the trade's side is lower than then.
+            fmin = cfg(e, "OITR_FRESH_MIN", 5)
+            if not why and fmin and fr and fr[-1] is now and mins(tr["time"], hm) >= fmin \
+                    and mins(tr.get("fresh_at", "00:00"), hm) >= fmin:
+                past = None
+                for r in same_set(rows)[:-1]:
+                    if mins(r["time"], hm) >= fmin:
+                        past = r
+                if past is not None and mins(past["time"], hm) <= fmin + 3:
+                    d_ce, d_pe = now["ce_chg"] - past["ce_chg"], now["pe_chg"] - past["pe_chg"]
+                    opp, mine = (d_pe, d_ce) if side == "PE" else (d_ce, d_pe)
+                    pk = "pe_prem" if side == "PE" else "ce_prem"
+                    need = (now["ce_oi"] + now["pe_oi"]) * cfg(e, "OITR_FRESH_PCT", 0.25) / 100
+                    if opp - mine >= need and (mine <= 0 or opp >= cfg(e, "OITR_FRESH_RATIO", 1.5) * mine) \
+                            and now[pk] < past[pk]:
+                        why = (f"fresh OI against the trade — last {mins(past['time'], hm)} min: "
+                               f"{'puts' if side == 'PE' else 'calls'} {lakh(opp)} vs "
+                               f"{'calls' if side == 'PE' else 'puts'} {lakh(mine)} lots · "
+                               f"ATM {side} ₹{past[pk]:g} → ₹{now[pk]:g}")
+                        tr["fresh_at"] = hm
+            if why:
                 if tr["lots"] > 1 and not tr.get("parts"):
                     near = [(x, nm) for x, nm in lad if sg * (spot - x) > touch and sg * (x - tr["stop"]) > 0]
                     if sg * (spot - tr["spot"]) > touch + buf:      # in profit: the entry is a candidate too
