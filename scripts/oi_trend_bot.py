@@ -27,7 +27,8 @@ Alerts (09:30–15:00; expiry day of the watched expiry until 14:30):
   While an alert is open, the same side does not alert again; the opposite side closes it (reversal).
 
 Exits — OITR_LOTS (2) lots per alert, on a ladder of index levels: previous-day pivots P / R1–R3 / S1–S3, CPR
-  (BC / TC), the 5-min Supertrend(10,3) and the OI walls (levels within 0.04 % merged):
+  (BC / TC), previous-day high / low (PDH / PDL), the 5-min Supertrend(10,3), today's OI walls and yesterday's
+  closing-OI walls (PD CE wall / PD PE wall: strike-wise PCR extremes) (levels within 0.04 % merged):
   stop      the nearest level behind the entry − OITR_LEVEL_BUF (0.05 %), at least OITR_STOP_PCT (0.1 %) away
   💰 LOT 1  booked when the index reaches the first level ahead (≥ OITR_T1_MIN 0.1 % away; "near" = within 0.02 %)
   lot 2     rides level by level: each level reached becomes its stop (📈 push); back through it by the buffer
@@ -257,6 +258,14 @@ def walls(per: dict, spot: float) -> tuple[float | None, float | None]:
     return (max(ce)[1] if ce else None), (max(pe)[1] if pe else None)
 
 
+def prev_walls(base: dict, spot: float) -> list:
+    """Yesterday's closing OI as levels: the strike above the price with the most call OI (resistance, the
+    low strike-PCR side) and the one below with the most put OI (support, the high strike-PCR side)."""
+    ce = [(v, k) for (k, t), v in base.items() if t == "CE" and k >= spot and v > 0]
+    pe = [(v, k) for (k, t), v in base.items() if t == "PE" and k <= spot and v > 0]
+    return ([(max(ce)[1], "PD CE wall")] if ce else []) + ([(max(pe)[1], "PD PE wall")] if pe else [])
+
+
 # ───────────────────────── analysis ─────────────────────────
 
 def same_set(rows: list[dict]) -> list[dict]:
@@ -422,12 +431,13 @@ def ladder(levels: list, spot: float) -> list:
 
 
 def index_levels(kite, name: str, day: datetime.date, upto: datetime.datetime | None, cache: dict) -> list:
-    """Pivots + CPR (previous day) and the 5-min Supertrend(10,3) of the index, closed candles only."""
+    """Pivots + CPR + previous-day high / low (PDH / PDL) and the 5-min Supertrend(10,3), closed candles only."""
     tok = INDEX[name][2]
     if "piv" not in cache:
         d = kite.historical_data(tok, datetime.datetime.combine(day - datetime.timedelta(days=10), datetime.time(9, 15)),
                                  datetime.datetime.combine(day - datetime.timedelta(days=1), datetime.time(15, 30)), "day")
-        cache["piv"] = pivots(d[-1]["high"], d[-1]["low"], d[-1]["close"]) if d else []
+        cache["piv"] = (pivots(d[-1]["high"], d[-1]["low"], d[-1]["close"])
+                        + [(d[-1]["high"], "PDH"), (d[-1]["low"], "PDL")]) if d else []
     out = list(cache["piv"])
     if "m5" not in cache or upto is None:
         cache["m5"] = kite.historical_data(tok, datetime.datetime.combine(day - datetime.timedelta(days=6),
@@ -1354,6 +1364,7 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
             except Exception as ex_:
                 print(f"[{hm}] {name}: levels n/a ({ex_!r})")
                 lv = [tuple(x) for x in st.get("piv", [])]
+            lv = lv + prev_walls(base, spot)
             eng = Engine(name, e, st, log, step, bool(all_exps) and all_exps[0] == str(today), lot)
             evs, info, _ = eng.run(rows, per, prev_per, price, price_now, lv)
             all_events[name], infos[name], nows[name] = evs, info, row
@@ -1497,6 +1508,7 @@ def replay(e: dict, day_s: str) -> None:
                     print(f"{nm}: levels n/a ({ex_!r}) — OI walls only")
                 d["lv_err"] = True
                 lv = []
+            lv = lv + prev_walls(base, d["spot"][hm])
             evs, info, _ = engines[nm].run(d["rows"], per, d["prev_per"], price, price_now, lv)
             d["prev_per"] = {k: v["oi"] for k, v in per.items()}
             jj = info["j"]
