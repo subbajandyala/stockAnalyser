@@ -525,7 +525,7 @@ class Engine:
                                                   else " · no level left — rides to 15:15"))
         lines.append("alert only — no order placed")
         events.append({"kind": "exit", "title": title, "lines": lines, "side": side, "tr": tr, "lots": lots,
-                       "final": not left})
+                       "final": not left, "p_now": p_now})
         if left:
             return
         parts = tr["parts"]
@@ -590,7 +590,8 @@ class Engine:
                     self.close(side, tr, hm, spot, p_now, 1, "💰 TARGET", f"index reached {name} {lvl:.0f}", events)
                 else:
                     gain = (p_now / tr["prem"] - 1) * 100 if p_now and tr["prem"] else 0.0
-                    events.append({"kind": "info", "title": f"📈 {self.name} {side} riding — passed {name}",
+                    events.append({"kind": "info", "tr": tr, "p_now": p_now, "trail": True,
+                                   "title": f"📈 {self.name} {side} riding — passed {name}",
                                    "lines": [f"📈 {side} — {self.name} {tr['opt']} passed {name} {lvl:.0f} ({gain:+.0f}%)",
                                              f"stop now index {'below' if side == 'CE' else 'above'} {tr['stop']:.0f}"
                                              + (f" · next {tr['target_name']} {tr['target']:.0f}" if tr.get("target")
@@ -900,7 +901,7 @@ def buy_trade(kite: KiteConnect, e: dict, tr: dict, lot: int, product: str) -> s
                                    transaction_type=kite.TRANSACTION_TYPE_SELL, quantity=filled, product=product,
                                    order_type=kite.ORDER_TYPE_SL, price=max(0.05, tick(trig * 0.95)),
                                    trigger_price=trig, tag="oitrend")
-            tr["pos"]["sl_oid"] = str(sid)
+            tr["pos"]["sl_oid"], tr["pos"]["trail"] = str(sid), trig
             txt += f"\nsafety stop in Kite: ₹{trig:g} (−{pct:g}%)"
         except Exception as ex_:
             txt += f"\n⚠️ safety stop failed ({ex_}) — bot exits still run every minute"
@@ -926,7 +927,45 @@ def sell_qty(kite: KiteConnect, ts: str, ex: str, qty: int, product: str) -> tup
     return filled, f"order ✓ SELL {ts} {filled} @ ₹{avg:g}" + (f" (of {qty})" if filled < qty else "")
 
 
-def sell_trade(kite: KiteConnect, tr: dict, lots: int, final: bool, pending: list) -> str:
+def trail_price(e: dict, pos: dict, p_now: float) -> float:
+    """Kite safety stop after a level is reached: OITR_TRAIL_SL (8) % under the premium at that level,
+    never below the buy price (break-even) and never lower than before."""
+    pct = cfg(e, "OITR_TRAIL_SL", 8)
+    return max(pos.get("trail", 0.0), pos["fill"], tick((p_now or 0) * (1 - pct / 100)))
+
+
+def place_stop(kite: KiteConnect, tr: dict, trig: float) -> str:
+    pos = tr["pos"]
+    trig = max(0.05, tick(trig))
+    pos["sl_oid"] = str(kite.place_order(variety=kite.VARIETY_REGULAR, exchange=tr["ex"], tradingsymbol=tr["ts"],
+                                         transaction_type=kite.TRANSACTION_TYPE_SELL, quantity=pos["qty"],
+                                         product=pos["product"], order_type=kite.ORDER_TYPE_SL,
+                                         price=max(0.05, tick(trig * 0.95)), trigger_price=trig, tag="oitrend"))
+    pos["trail"] = trig
+    return f"safety stop in Kite: {pos['qty']} @ ₹{trig:g}"
+
+
+def trail_stop(kite: KiteConnect, e: dict, tr: dict, p_now: float) -> str:
+    """Move the Kite safety stop up as the ride passes a level."""
+    pos = tr.get("pos")
+    if not pos or pos.get("qty", 0) <= 0:
+        return ""
+    trig = trail_price(e, pos, p_now)
+    if trig <= pos.get("trail", 0.0) + 0.04:
+        return ""
+    try:
+        if pos.get("sl_oid"):
+            kite.modify_order(variety=kite.VARIETY_REGULAR, order_id=pos["sl_oid"], trigger_price=trig,
+                              price=max(0.05, tick(trig * 0.95)))
+            pos["trail"] = trig
+            return f"safety stop in Kite moved up: {pos['qty']} @ ₹{trig:g}"
+        return place_stop(kite, tr, trig)
+    except Exception as ex_:
+        return f"⚠️ safety stop not moved ({ex_})"
+
+
+def sell_trade(kite: KiteConnect, tr: dict, lots: int, final: bool, pending: list, e: dict | None = None,
+               p_now: float = 0.0) -> str:
     """Sell `lots` of a bot position (all that is left when final); keeps the Kite safety stop in step."""
     pos = tr.get("pos")
     if not pos or pos.get("qty", 0) <= 0:
@@ -947,14 +986,9 @@ def sell_trade(kite: KiteConnect, tr: dict, lots: int, final: bool, pending: lis
         txt += f" — retrying {want - sold} next minute"
     elif "no open position" in txt:
         pos["qty"] = 0
-    if pos["qty"] > 0 and not final:                      # put the safety stop back for what is left
+    if pos["qty"] > 0 and not final:                      # safety stop back for what is left — trailed up
         try:
-            trig = max(0.05, tick(pos["fill"] * 0.7))
-            pos["sl_oid"] = str(kite.place_order(variety=kite.VARIETY_REGULAR, exchange=tr["ex"],
-                                                 tradingsymbol=tr["ts"], transaction_type=kite.TRANSACTION_TYPE_SELL,
-                                                 quantity=pos["qty"], product=pos["product"],
-                                                 order_type=kite.ORDER_TYPE_SL, price=max(0.05, tick(trig * 0.95)),
-                                                 trigger_price=trig, tag="oitrend"))
+            txt += "\n" + place_stop(kite, tr, trail_price(e or {}, pos, p_now))
         except Exception as ex_:
             txt += f"\n⚠️ safety stop not re-placed ({ex_})"
     return txt
@@ -1051,7 +1085,11 @@ def do_orders(kite: KiteConnect, e: dict, state: dict, all_events: dict, lots_of
                     state["_orders"] = state.get("_orders", 0) + 1
                     txt = buy_trade(kite, e, tr, lots_of[name], product)
             elif ev["kind"] == "exit":
-                txt = sell_trade(kite, tr, ev["lots"], ev["final"], pending)
+                txt = sell_trade(kite, tr, ev["lots"], ev["final"], pending, e, ev.get("p_now") or 0.0)
+            elif ev.get("trail"):
+                txt = trail_stop(kite, e, tr, ev.get("p_now") or 0.0)
+                if not txt:
+                    continue
             else:
                 continue
             ev["lines"] = [x for x in ev["lines"] if x != "alert only — no order placed"] + txt.split("\n")
