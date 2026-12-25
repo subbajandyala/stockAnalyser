@@ -897,6 +897,18 @@ def day_report(log: list, day: datetime.date, ranges: dict) -> str:
             (won if rs > 0 else lost).append(rs)
         else:
             out.append(f"{i}. {L['time']} {L['index']} {L['opt']} [{L['tag']}] in ₹{ent:g} · still open")
+    reasons: dict = {}
+    for L in log:
+        ent, lot = L.get("prem") or 0.0, L.get("lot") or 1
+        for x in (L.get("parts") or ([{"prem": L.get("exit_prem") or 0, "lots": L.get("lots0") or 1,
+                                       "why": L.get("exit_why", "")}] if L.get("exit") else [])):
+            r = reasons.setdefault(x["why"], [0, 0.0])
+            r[0] += 1
+            r[1] += (x["prem"] - ent) * lot * x["lots"] if ent and x["prem"] else 0.0
+    n_sell = sum(r[0] for r in reasons.values())
+    tail = ["", f"orders: {len(log)} buys · {n_sell} sells", "by exit reason:"] + \
+        [f"  {w or '?'}: {c} · {'+' if v >= 0 else '−'}₹{abs(v):,.0f}"
+         for w, (c, v) in sorted(reasons.items(), key=lambda kv: kv[1][1])]
     head = [f"📋 OI trend report {day:%d %b} — per alert lots as shown"]
     for n, (hi, lo, cl) in ranges.items():
         head.append(f"{n}: high {hi:,.1f} · low {lo:,.1f} · close {cl:,.1f}")
@@ -910,7 +922,7 @@ def day_report(log: list, day: datetime.date, ranges: dict) -> str:
             tags.setdefault(L["tag"], []).append((L["exit_prem"] - L["prem"]) * (L.get("lot") or 1)
                                                  * (L.get("lots0") or 1))
     by_tag = " · ".join(f"{t} {len(v)}: {'+' if sum(v) >= 0 else '−'}₹{abs(sum(v)):,.0f}" for t, v in tags.items())
-    return ("\n".join(head + [foot, by_tag]) + "\n\n" + "\n\n".join(out) +
+    return ("\n".join(head + [foot, by_tag]) + "\n\n" + "\n\n".join(out) + "\n".join(tail) +
             "\n\npremiums = live prices at alert / exit; no brokerage or slippage")
 
 
@@ -1563,8 +1575,14 @@ def main() -> None:
     ap.add_argument("--scorecard", action="store_true", help="push today's scorecard now")
     ap.add_argument("--report", nargs="?", const="today", metavar="YYYY-MM-DD",
                     help="push the day report now (default today)")
+    ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
+                    help="override .env settings for this run, e.g. --set OITR_REENTRY=0 OITR_FRESH_MIN=0")
     a = ap.parse_args()
     e = env()
+    for kv in a.set:
+        k, _, v = kv.partition("=")
+        e[k.strip()] = v.strip()
+        print(f"setting {k.strip()}={v.strip()}")
     if a.replay:
         replay(e, a.replay)
         return
