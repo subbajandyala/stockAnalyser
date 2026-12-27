@@ -9,6 +9,11 @@ its OI swings as positions close (one strike set for the day, re-centred only af
   weighted gap      the same with near-ATM strikes counted fully, 2–3 strikes away 0.6, further 0.3
   day bias          (PE chg − CE chg) / (|PE| + |CE|): ≥ +20 % BULLISH, ≤ −20 % BEARISH
   COI PCR, PCR, Vol PCR, the ATM CE / PE premiums, the current-month future's price and OI
+  OITR_LTP_CONFIRM=1 (off by default): OI is read together with each contract's price — OI ↑ LTP ↓ writing,
+                   OI ↑ LTP ↑ long buildup, OI ↓ LTP ↑ short covering, OI ↓ LTP ↓ long unwinding (× OITR_LTP_UNWIND
+                   0.5). CE chg / PE chg then mean bearish / bullish OI (call writing + put buying + put short
+                   covering + call unwinding vs the mirror), counted from the first scan of the day, and every rule
+                   above and below uses them. Switch it only before the market opens (the day's CSV mixes otherwise).
 
 Alerts (09:30–15:00; expiry day of the watched expiry until 14:30):
   ⚡ JUMP (1 min)  weighted gap moves ≥ OITR_JUMP_X (3)× its normal minute move of the day, option volume that
@@ -223,8 +228,10 @@ def weight(k: float, center: float, step: float) -> float:
 
 
 def build_row(hm: str, spot: float, per: dict, base: dict, center: float, step: float, expiry: str,
-              fut: float, fut_oi: float) -> dict:
-    """per: {(strike, type): {oi, vol, ltp}} in lots; base: {(strike, type): yesterday's OI in lots}."""
+              fut: float, fut_oi: float, acc: dict | None = None) -> dict:
+    """per: {(strike, type): {oi, vol, ltp}} in lots; base: {(strike, type): yesterday's OI in lots}.
+    acc (OITR_LTP_CONFIRM=1): the day's OI+LTP totals → CE chg = bearish OI, PE chg = bullish OI, weighted gap
+    from them; the raw sums are kept as ce_raw / pe_raw."""
     a = {"CE": [0.0, 0.0, 0.0, 0.0], "PE": [0.0, 0.0, 0.0, 0.0]}   # chg, oi, vol, weighted chg
     for (k, t), v in per.items():
         if (k, t) not in base:
@@ -238,7 +245,65 @@ def build_row(hm: str, spot: float, per: dict, base: dict, center: float, step: 
     return {"time": hm, "spot": spot, "ce_chg": a["CE"][0], "pe_chg": a["PE"][0], "ce_oi": a["CE"][1],
             "pe_oi": a["PE"][1], "ce_vol": a["CE"][2], "pe_vol": a["PE"][2], "wgap": a["PE"][3] - a["CE"][3],
             "ce_prem": per.get((center, "CE"), {}).get("ltp", 0.0), "pe_prem": per.get((center, "PE"), {}).get("ltp", 0.0),
-            "fut": fut, "fut_oi": fut_oi, "atm": center, "expiry": expiry}
+            "fut": fut, "fut_oi": fut_oi, "atm": center, "expiry": expiry} | (
+        {} if acc is None else {"ce_raw": a["CE"][0], "pe_raw": a["PE"][0], "ce_chg": acc.get("bear", 0.0),
+                                "pe_chg": acc.get("bull", 0.0), "wgap": acc.get("wbull", 0.0) - acc.get("wbear", 0.0),
+                                "ltp": dict(acc)})
+
+
+CATS = ("cw", "cb", "csc", "clu", "pw", "pb", "psc", "pu")
+CAT_NAME = {"cw": "call writing", "cb": "call buying", "csc": "call short covering", "clu": "call long unwinding",
+            "pw": "put writing", "pb": "put buying", "psc": "put short covering", "pu": "put long unwinding"}
+BEAR_CATS, BULL_CATS = ("cw", "pb", "psc", "clu"), ("pw", "cb", "csc", "pu")
+
+
+def ltp_classify(per: dict, ref: dict, acc: dict, center: float, step: float, unwind: float) -> None:
+    """OI read together with the option's price (LTP), contract by contract:
+         OI ↑ LTP ↓  writing        (CE: call writing → bearish · PE: put writing → bullish)
+         OI ↑ LTP ↑  long buildup   (CE: call buying  → bullish · PE: put buying  → bearish)
+         OI ↓ LTP ↑  short covering (CE → bullish, fast up · PE → bearish, fast down)
+         OI ↓ LTP ↓  long unwinding (CE → bearish · PE → bullish), counted × unwind (no fresh sellers)
+       LTP is compared with the price at the contract's previous OI change (SENSEX OI updates every few minutes).
+       Flat LTP: OI added counts as writing, OI cut is ignored. Updates ref {key: [oi, ltp]} and the day totals acc
+       (lots, per category, plus bear / bull and their near-ATM weighted versions)."""
+    for key, v in per.items():
+        oi, ltp = v["oi"], v["ltp"]
+        r = ref.get(key)
+        if r is None or not ltp:
+            ref[key] = [oi, ltp]
+            continue
+        d_oi, d_p = oi - r[0], ltp - r[1]
+        if abs(d_oi) < 1e-9:
+            continue
+        ref[key] = [oi, ltp]
+        t = key[1]
+        if d_oi > 0:
+            cat = ("cw" if t == "CE" else "pw") if d_p <= 0 else ("cb" if t == "CE" else "pb")
+            amt = d_oi
+        elif d_p > 0:
+            cat, amt = ("csc" if t == "CE" else "psc"), -d_oi
+        elif d_p < 0:
+            cat, amt = ("clu" if t == "CE" else "pu"), -d_oi * unwind
+        else:
+            continue
+        acc[cat] = acc.get(cat, 0.0) + amt
+        w = weight(key[0], center, step)
+        side = "bear" if cat in BEAR_CATS else "bull"
+        acc[side] = acc.get(side, 0.0) + amt
+        acc["w" + side] = acc.get("w" + side, 0.0) + amt * w
+
+
+def ltp_text(acc: dict) -> str:
+    """The biggest OI+LTP categories of the day, e.g. 'call writing +1.2 L · put buying +40,000'."""
+    top = sorted(((acc.get(c, 0.0), c) for c in CATS if acc.get(c, 0.0) > 0), reverse=True)[:3]
+    return " · ".join(f"{CAT_NAME[c]} {lakh(v)}" for v, c in top) or "no OI change yet"
+
+
+def ltp_move(side: str, acc: dict) -> str:
+    """The main OI+LTP driver of the day on the trade's side."""
+    cs = BULL_CATS[:3] if side == "CE" else BEAR_CATS[:3]
+    v, c = max((acc.get(c, 0.0), c) for c in cs)
+    return CAT_NAME[c].upper() if v > 0 else ("PUT WRITING" if side == "CE" else "CALL WRITING")
 
 
 def bias(ce: float, pe: float) -> tuple[str, float]:
@@ -508,7 +573,9 @@ def suggest(side: str, kind: str, mtype: str, fut: str, tag: str, dist: float) -
     tips.append({"STRONG": "flow and day agree — normal size",
                  "EARLY": "15-min flow not confirmed yet — half size, add if the gap keeps moving",
                  "AGAINST DAY": "against the day's writing — small size, book fast"}.get(tag, ""))
-    if "WRITING" in mtype:
+    if "BUYING" in mtype:
+        tips.append("option buyers chasing — momentum, trail the stop")
+    elif "WRITING" in mtype:
         tips.append("writers building a " + ("floor" if side == "CE" else "ceiling") + " — can hold for the target")
     else:
         tips.append("short covering / unwinding — fast move, book 20–25% quickly")
@@ -758,7 +825,8 @@ class Engine:
                 dce, dpe = src["dce"], src["dpe"]
             else:
                 dce, dpe = src["d_ce"], src["d_pe"]
-            mtype = move_type(side, dce, dpe) if dce or dpe else "trend resumed"
+            mtype = (ltp_move(side, now["ltp"]) if "ltp" in now and kind != "REENTRY" else
+                     move_type(side, dce, dpe) if dce or dpe else "trend resumed")
             loc, dist = where(per, prev_per, side, now["atm"], self.step, spot) if kind == "JUMP" else ("", 0.0)
             day_ok = f["bias"] == ("BULLISH" if side == "CE" else "BEARISH")
             flow_ok = kind == "FLOW" or f.get("dir") == side or \
@@ -790,6 +858,7 @@ class Engine:
                      (f"15-min: {flow_text(f)}" if kind == "JUMP" else
                       f"day: {f['bias']} · CE chg {lakh(now['ce_chg'])} · PE chg {lakh(now['pe_chg'])} lots · "
                       f"COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])}"),
+                     *([f"OI+LTP: {ltp_text(now['ltp'])}"] if "ltp" in now else []),
                      f"stop: index {'below' if side == 'CE' else 'above'} {stop:.0f} ({stop_name})"
                      + (f" · premium ₹{prem * 0.75:.1f} (−25%)" if prem else ""),
                      f"lot 1: book at {t1n} {t1:.0f} · lot 2 rides: "
@@ -823,7 +892,9 @@ def summary_line(name: str, now: dict, info: dict) -> str:
     f = info["f"]
     return (f"{name} {now['spot']:.1f} · {f['bias']} (diff {f['diff_pct']:+.0f}%) · CE chg {lakh(now['ce_chg'])} · "
             f"PE chg {lakh(now['pe_chg'])} lots · COI PCR {coi_pcr(now['ce_chg'], now['pe_chg'])} · "
-            f"PCR {now['pe_oi'] / max(now['ce_oi'], 1):.2f} · Vol PCR {now['pe_vol'] / max(now['ce_vol'], 1):.2f}")
+            f"PCR {now['pe_oi'] / max(now['ce_oi'], 1):.2f} · Vol PCR {now['pe_vol'] / max(now['ce_vol'], 1):.2f}"
+            + (f" · OI+LTP (CE chg = bearish, PE chg = bullish; raw CE {lakh(now['ce_raw'])} PE {lakh(now['pe_raw'])}):"
+               f" {ltp_text(now['ltp'])}" if "ltp" in now else ""))
 
 
 def star_both(all_events: dict, infos: dict) -> None:
@@ -1333,8 +1404,14 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
                         float(d.get("volume") or 0) / lot, float(d.get("last_price") or 0),
                         float(base_s[l["ts"]]) / lot, l["exp"] == used[0])
             fq = q.get(f"{fut['ex']}:{fut['ts']}", {}) if fut else {}
+            acc = None
+            if e.get("OITR_LTP_CONFIRM", "0") == "1":
+                ref = {(float(k.split("|")[0]), k.split("|")[1]): v for k, v in st.get("ltp_ref", {}).items()}
+                acc = st.setdefault("ltp_acc", {})
+                ltp_classify(per, ref, acc, st["center"], step, cfg(e, "OITR_LTP_UNWIND", 0.5))
+                st["ltp_ref"] = {f"{k:g}|{t}": v for (k, t), v in ref.items()}
             row = build_row(hm, spot, per, base, st["center"], step, expiry,
-                            float(fq.get("last_price") or 0), float(fq.get("oi") or 0) / lot)
+                            float(fq.get("last_price") or 0), float(fq.get("oi") or 0) / lot, acc)
             p = day / f"{name}.csv"
             rows = []
             if p.exists():
@@ -1345,7 +1422,7 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
             if not a.dry_run:
                 new = not p.exists()
                 with p.open("a", newline="") as fh:
-                    w = csv.DictWriter(fh, fieldnames=FIELDS)
+                    w = csv.DictWriter(fh, fieldnames=FIELDS, extrasaction="ignore")
                     if new:
                         w.writeheader()
                     w.writerow({k: (round(v, 2) if isinstance(v, float) else v) for k, v in row.items()})
@@ -1469,7 +1546,7 @@ def replay(e: dict, day_s: str) -> None:
             fbars = {c["date"].strftime("%H:%M"): c for c in kite.historical_data(fut["token"], t0, t1, "minute", oi=True)}
         be = buy_expiry(list(instr.get(name, {})), day)
         data[name] = dict(expiry=expiry, first=used[0], buy=be if be in used else used[-1], spot=spot, step=step, center=center, lot=lot, opt=opt, base=base,
-                          fbars=fbars, rows=[], cum={}, prev_per={})
+                          fbars=fbars, rows=[], cum={}, prev_per={}, ltp_ref={}, ltp_acc={})
     if not data:
         return
     state, log, all_lines = {}, [], []
@@ -1497,7 +1574,11 @@ def replay(e: dict, day_s: str) -> None:
                 continue
             if hm in d["fbars"]:
                 last_fut[nm] = (d["fbars"][hm]["close"], d["fbars"][hm]["oi"] / d["lot"])
-            row = build_row(hm, d["spot"][hm], per, base, d["center"], d["step"], d["expiry"], *last_fut[nm])
+            acc = None
+            if e.get("OITR_LTP_CONFIRM", "0") == "1":
+                acc = d["ltp_acc"]
+                ltp_classify(per, d["ltp_ref"], acc, d["center"], d["step"], cfg(e, "OITR_LTP_UNWIND", 0.5))
+            row = build_row(hm, d["spot"][hm], per, base, d["center"], d["step"], d["expiry"], *last_fut[nm], acc)
             d["rows"].append(row)
 
             def price(side, spot_, _d=d):
