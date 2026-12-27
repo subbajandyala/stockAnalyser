@@ -1388,13 +1388,21 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
     base_s = json.loads(base_p.read_text()) if base_p.exists() else {}
     state = json.loads(state_p.read_text()) if state_p.exists() else {}
     log = state.setdefault("_log", [])
+    if not a.force and not (day / "open.ok").exists():
+        # a trading day has today's minute candles; a holiday has none (the quote's timestamp is "now" on
+        # holidays too, so it cannot tell). Checked until the first candle is seen, then cached for the day.
+        t0 = datetime.datetime.combine(today, datetime.time(9, 15))
+        try:
+            bars = kite.historical_data(INDEX[names[0]][2], t0, now, "minute")
+        except Exception as ex_:
+            print(f"[{hm}] market check failed — {ex_!r}")
+            return
+        if not bars:
+            print(f"[{hm}] market closed today (no index candles yet)")
+            return
+        (day / "open.ok").touch()
     instr = instruments(kite, today, names)
     spots = kite.quote([INDEX[n][1] for n in names])
-    if not a.force:
-        lt = [v.get("last_trade_time") or v.get("timestamp") for v in spots.values()]
-        if lt and all(hasattr(t, "date") and t.date() < today for t in lt):
-            print(f"[{hm}] market closed today")
-            return
     if not state_p.exists() and not a.dry_run:
         print(f"===== OI trend {today} ({today:%A}) =====")        # day marker for scripts/oilog.sh day <date>
     all_events, infos, nows, lots_of = {}, {}, {}, {}
