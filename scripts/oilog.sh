@@ -9,9 +9,13 @@
 cd "$(dirname "$0")/.." || exit 1
 LOG=oi_trend.log
 G=$'\e[1;32m'; R=$'\e[1;31m'; Y=$'\e[1;33m'; C=$'\e[36m'; M=$'\e[1;35m'; B=$'\e[1;34m'; D=$'\e[2m'; N=$'\e[0m'
+RU=$'\e[4;1;31m'; GU=$'\e[4;1;32m'; W=$'\e[1;37m'   # CE chg red, PE chg green (underlined)
 colour() {
   sed -u \
     -e "s/^\(\[[0-9:]*\]\)/${D}\1${N}/" \
+    -e "s/\(CE chg [-+−]\?[0-9.,]*\( L\)\?\|calls [-+−][0-9.,]*\( L\)\?\)/${RU}\1${N}/g" \
+    -e "s/\(PE chg [-+−]\?[0-9.,]*\( L\)\?\|puts [-+−][0-9.,]*\( L\)\?\)/${GU}\1${N}/g" \
+    -e "s/\(COI PCR [0-9.]*\)/${W}\1${N}/g" \
     -e "s/\(BUY CE\|BULLISH\|PUT WRITING\|CALL BUYING\|CALL SHORT COVERING\|LOT 1\|riding\|+₹[0-9,]*\)/${G}\1${N}/g" \
     -e "s/\(BUY PE\|BEARISH\|CALL WRITING\|PUT BUYING\|PUT SHORT COVERING\|STOP\|−₹[0-9,]*\)/${R}\1${N}/g" \
     -e "s/\(NEUTRAL\|EXIT\|HALF\|MANUAL\|KITE SL\)/${Y}\1${N}/g" \
@@ -26,6 +30,7 @@ pick() { if [ "$1" = trades ]; then grep -E "$TR"; else cat; fi; }
 # "market closed" lines are left out
 sessions() {
   grep -v "market closed today" "$LOG" | awk -v want="$1" '
+    BEGIN { n = 0 }
     match($0, /^\[[0-9][0-9]:[0-9][0-9]\]/) { t = substr($0, 2, 5); if (prev != "" && t < prev && prev >= "12:00" && t < "12:00") n++; prev = t }
     /^===== OI trend / { if (NR > 1) n++; prev = "" }
     { day[n] = day[n] $0 "\n" }
