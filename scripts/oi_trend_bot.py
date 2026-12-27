@@ -671,6 +671,7 @@ class Engine:
         for side, tr in list(st["open"].items()):
             sg = 1 if side == "CE" else -1
             p_now = price_now(tr)
+            tr["last_p"], tr["last_spot"] = p_now, spot
             if p_now and tr["prem"]:
                 tr["peak"] = max(tr.get("peak", tr["prem"]), p_now)
             if sg * (spot - tr["stop"]) <= 0:
@@ -895,6 +896,45 @@ def summary_line(name: str, now: dict, info: dict) -> str:
             f"PCR {now['pe_oi'] / max(now['ce_oi'], 1):.2f} · Vol PCR {now['pe_vol'] / max(now['ce_vol'], 1):.2f}"
             + (f" · OI+LTP (CE chg = bearish, PE chg = bullish; raw CE {lakh(now['ce_raw'])} PE {lakh(now['pe_raw'])}):"
                f" {ltp_text(now['ltp'])}" if "ltp" in now else ""))
+
+
+def detail_lines(name: str, rows: list, info: dict, st: dict, lot: int) -> list:
+    """Extra log lines each minute: spot and its move, ATM premiums, futures basis, walls, the nearest levels, and
+    for an open trade its live premium, ₹ P&L, stop / next level distances and the Kite SL."""
+    now = rows[-1]
+    spot, first = now["spot"], rows[0]["spot"]
+    prev = rows[-2]["spot"] if len(rows) > 1 else spot
+    fut = now.get("fut") or 0
+    out = [f"   {name} spot {spot:,.1f} ({spot - prev:+.1f} 1m · {spot - first:+.1f} since {rows[0].get('time', 'open')}) · ATM {now['atm']:g} "
+           f"CE ₹{now['ce_prem']:g} PE ₹{now['pe_prem']:g}"
+           + (f" · fut {fut:,.1f} (basis {fut - spot:+.1f})" if fut else "")
+           + (f" · walls CE {info['res']:g} ({info['res'] - spot:+.0f}) / PE {info['sup']:g} ({info['sup'] - spot:+.0f})"
+              if info.get("res") and info.get("sup") else "")]
+    lad = info.get("ladder") or []
+    dn = sorted([x for x in lad if x[0] < spot], key=lambda v: -v[0])[:2]
+    up = sorted([x for x in lad if x[0] >= spot], key=lambda v: v[0])[:2]
+    if lad:
+        out.append("   levels: below " + (" · ".join(f"{nm} {x:,.0f} ({x - spot:+.0f})" for x, nm in dn) or "none")
+                   + " | above " + (" · ".join(f"{nm} {x:,.0f} ({x - spot:+.0f})" for x, nm in up) or "none"))
+    for side, tr in (st.get("open") or {}).items():
+        p, ent, n = tr.get("last_p") or 0.0, tr.get("prem") or 0.0, tr.get("lots") or 1
+        pos = tr.get("pos") or {}
+        qty = pos.get("qty") or n * lot
+        pnl = (p - (pos.get("fill") or ent)) * qty if p and ent else 0.0
+        line = (f"   OPEN {tr['opt']} ×{n} lots ({qty}) since {tr['time']} · in ₹{pos.get('fill') or ent:g} · now ₹{p:g}"
+                + (f" ({(p / ent - 1) * 100:+.1f}%, {'+' if pnl >= 0 else '−'}₹{abs(pnl):,.0f})" if p and ent else "")
+                + (f" · peak ₹{tr['peak']:g}" if tr.get("peak") else "")
+                + f" · stop {tr['stop']:,.0f} {tr.get('stop_name', '')} ({tr['stop'] - spot:+.0f})")
+        if tr.get("target"):
+            line += f" · next {tr.get('target_name', '')} {tr['target']:,.0f} ({tr['target'] - spot:+.0f})"
+        if pos.get("trail"):
+            line += f" · Kite SL ₹{pos['trail']:g}"
+        if tr.get("parts"):
+            line += f" · booked {sum(x['lots'] for x in tr['parts'])} lots"
+        if tr.get("against_n"):
+            line += f" · OI against {tr['against_n']}/3"
+        out.append(line)
+    return out
 
 
 def star_both(all_events: dict, infos: dict) -> None:
@@ -1461,6 +1501,7 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
             print(f"[{hm}] {summary_line(name, row, info)} · {info['fut']}"
                   + (f" · {jump_text(j)}" if j else "") + f" · {flow_text(info['f'])}"
                   + (f" · blocked: {info['blocked']}" if info["blocked"] else ""))
+            print("\n".join(detail_lines(name, rows, info, st, int(lot))))
         except Exception as ex_:
             print(f"[{hm}] {name}: scan failed — {ex_!r}")
     star_both(all_events, infos)
