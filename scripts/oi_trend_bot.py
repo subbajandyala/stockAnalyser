@@ -1395,6 +1395,8 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
         if lt and all(hasattr(t, "date") and t.date() < today for t in lt):
             print(f"[{hm}] market closed today")
             return
+    if not state_p.exists() and not a.dry_run:
+        print(f"===== OI trend {today} ({today:%A}) =====")        # day marker for scripts/oilog.sh day <date>
     all_events, infos, nows, lots_of = {}, {}, {}, {}
     if e.get("OITR_AUTO_TRADE", "0") == "1" and not a.dry_run:
         try:
