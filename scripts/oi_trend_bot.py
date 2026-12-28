@@ -46,7 +46,8 @@ Exits — OITR_LOTS (2) lots per alert, on a ladder of index levels: previous-da
             second time → 🚪 EXIT the rest. OITR_AGAINST_SCANS=0 turns it off.
   fresh 5-min flow: only the newest OI (day totals now vs OITR_FRESH_MIN 5 min ago): the side against the trade
             added ≥ OITR_FRESH_PCT (0.25) % of the OI more than the trade's side, ≥ OITR_FRESH_RATIO (1.5) × it,
-            and the ATM premium of the trade's side fell → the same ✂️ HALF / 🚪 EXIT. OITR_FRESH_MIN=0 = off.
+            the ATM premium of the trade's side fell ≥ OITR_FRESH_DROP (8) %, the index moved against the trade,
+            all on OITR_FRESH_CONFIRM (2) fresh OI updates in a row → the same ✂️ HALF / 🚪 EXIT. OITR_FRESH_MIN=0 = off.
   🔁 re-entry: after an exit in profit (not a stop, not 15:15) the bot waits — no time limit, only the data — for
             the index to go back through the level that ended the ride, with the day bias still the same way,
             the 15-min flow not against, the fresh 5-min OI not against and the premium rising; then it buys
@@ -726,13 +727,21 @@ class Engine:
                     opp, mine = (d_pe, d_ce) if side == "PE" else (d_ce, d_pe)
                     pk = "pe_prem" if side == "PE" else "ce_prem"
                     need = (now["ce_oi"] + now["pe_oi"]) * cfg(e, "OITR_FRESH_PCT", 0.25) / 100
-                    if opp - mine >= need and (mine <= 0 or opp >= cfg(e, "OITR_FRESH_RATIO", 1.5) * mine) \
-                            and now[pk] < past[pk]:
-                        why = (f"fresh OI against the trade — last {mins(past['time'], hm)} min: "
-                               f"{'puts' if side == 'PE' else 'calls'} {lakh(opp)} vs "
-                               f"{'calls' if side == 'PE' else 'puts'} {lakh(mine)} lots · "
-                               f"ATM {side} ₹{past[pk]:g} → ₹{now[pk]:g}")
-                        tr["fresh_at"] = hm
+                    drop = cfg(e, "OITR_FRESH_DROP", 8) / 100
+                    hit = (opp - mine >= need and (mine <= 0 or opp >= cfg(e, "OITR_FRESH_RATIO", 1.5) * mine)
+                           and past[pk] and now[pk] <= past[pk] * (1 - drop)          # a real premium drop
+                           and sg * (now["spot"] - past["spot"]) < 0)                 # index moving against
+                    # confirmed on OITR_FRESH_CONFIRM (2) fresh OI updates in a row: one update can be one-sided
+                    # (SENSEX calls and puts refresh at different moments; a dip reads all new OI as against)
+                    tr["fresh_n"] = tr.get("fresh_n", 0) + 1 if hit else 0
+                    if hit and tr["fresh_n"] >= int(cfg(e, "OITR_FRESH_CONFIRM", 2)):
+                        lt = "ltp" in now
+                        nce, npe = ("bearish OI", "bullish OI") if lt else ("calls", "puts")
+                        n_opp, n_mine = (npe, nce) if side == "PE" else (nce, npe)
+                        why = (f"fresh OI against the trade — last {mins(past['time'], hm)} min: {n_opp} {lakh(opp)} "
+                               f"vs {n_mine} {lakh(mine)} lots ({tr['fresh_n']} updates) · ATM {side} "
+                               f"₹{past[pk]:g} → ₹{now[pk]:g} · index {now['spot'] - past['spot']:+.0f}")
+                        tr["fresh_at"], tr["fresh_n"] = hm, 0
             if why:
                 if tr["lots"] > 1 and not tr.get("parts"):
                     near = [(x, nm) for x, nm in lad if sg * (spot - x) > touch and sg * (x - tr["stop"]) > 0]
