@@ -31,6 +31,10 @@ Every minute (records from 09:16, signals GB_FROM 12:00 – GB_TO 15:20):
       ❎ FAILED      after HUNT/BLAST the index is back on the near side of the trap strike and the running
                     option gave back half its rise → the side returns to watching (10-min pause)
 
+Information only (not a trigger): OI+LTP over the last GB_OI_MIN (5) min on ATM ± 5 strikes — call/put writing,
+buying, short covering, long unwinding with the lean (UP / DOWN / mixed) — and the futures (buildup / covering /
+unwinding). On every minute line and on HUNT / BLAST / FAILED pushes.
+
 Files: log → cron `>> gamma_trap.log`; minute quotes → data/gamma/<date>/<NAME>.csv; state.json.
 Push: ntfy topic GB_TOPIC (default: OITR_TOPIC, then oi-change-alert-index).
 
@@ -91,6 +95,7 @@ def expiry_instr(kite, today: datetime.date, names: list[str], any_day: bool = F
     if p.exists():
         return json.loads(p.read_text())
     by: dict = {}
+    fut: dict = {}
     shared = ROOT / "data" / "oitrend" / f"instr_{today}.json"
     try:
         d = json.loads(shared.read_text()) if shared.exists() else {}
@@ -100,6 +105,8 @@ def expiry_instr(kite, today: datetime.date, names: list[str], any_day: bool = F
         for n in names:
             for x, legs in d[n].items():
                 by.setdefault(n, {})[x] = [dict(l, ex=INDEX[n][0]) for l in legs]
+            if d.get("_fut", {}).get(n):
+                fut[n] = {"ts": d["_fut"][n]["ts"], "ex": d["_fut"][n]["ex"]}
     elif datetime.datetime.now(IST).time() < datetime.time(9, 21) and not any_day:
         return None                                              # let the OI trend bot load it first
     else:
@@ -109,11 +116,14 @@ def expiry_instr(kite, today: datetime.date, names: list[str], any_day: bool = F
                     by.setdefault(r["name"], {}).setdefault(str(r["expiry"]), []).append(
                         {"strike": float(r["strike"]), "type": r["instrument_type"], "ts": r["tradingsymbol"],
                          "ex": ex, "token": int(r["instrument_token"])})
+                elif r["name"] in names and r["instrument_type"] == "FUT" and r["expiry"] >= today:
+                    if r["name"] not in fut or str(r["expiry"]) < fut[r["name"]]["exp"]:
+                        fut[r["name"]] = {"ts": r["tradingsymbol"], "ex": ex, "exp": str(r["expiry"])}
     out = {}
     for n, exps in by.items():
         ks = sorted(x for x in exps if x >= str(today))
         if len(ks) > 1 and (ks[0] == str(today) or any_day):
-            out[n] = {"cur": ks[0], "next": ks[1],
+            out[n] = {"cur": ks[0], "next": ks[1], "fut": fut.get(n),
                       "legs": [dict(l, exp="cur") for l in exps[ks[0]]] + [dict(l, exp="next") for l in exps[ks[1]]]}
     p.write_text(json.dumps(out))
     for old in DATA.glob("instr_*.json"):
@@ -139,6 +149,50 @@ def side_view(snap: dict, t: str, limit: float, step: float) -> dict | None:
     return {"cheap": cheap, "theta": theta, "trap": trap, "win": win}
 
 
+CAT_NAME = {"cw": "call writing", "cb": "call buying", "csc": "call short covering", "clu": "call long unwinding",
+            "pw": "put writing", "pb": "put buying", "psc": "put short covering", "pu": "put long unwinding"}
+BULL = ("csc", "cb", "pw", "pu")                     # index-up readings; the rest are index-down readings
+
+
+def oi_ltp(now: dict, past: dict, step: float, n: int = 5) -> dict:
+    """OI + LTP over the last minutes on the expiring strikes ATM ± n: per strike OI change with its premium
+    change → call/put writing, buying, short covering, long unwinding. {category: OI change size}."""
+    spot = now["spot"]
+    acc: dict = {}
+    for (k, t), (p, oi, _v) in now["cur"].items():
+        if abs(k - spot) > (n + 0.5) * step or (k, t) not in past["cur"]:
+            continue
+        p0, oi0, _ = past["cur"][(k, t)]
+        doi, dp = oi - oi0, p - p0
+        if not doi or not dp:
+            continue
+        c = ("cw" if dp < 0 else "cb") if doi > 0 else ("csc" if dp > 0 else "clu")
+        if t == "PE":
+            c = {"cw": "pw", "cb": "pb", "csc": "psc", "clu": "pu"}[c]
+        acc[c] = acc.get(c, 0.0) + abs(doi)
+    return acc
+
+
+def oi_ltp_text(acc: dict, top: int = 3) -> str:
+    if not acc:
+        return "no OI change"
+    best = sorted(acc.items(), key=lambda x: -x[1])[:top]
+    up = sum(v for c, v in acc.items() if c in BULL)
+    dn = sum(v for c, v in acc.items() if c not in BULL)
+    lean = "UP" if up > 1.2 * dn else "DOWN" if dn > 1.2 * up else "mixed"
+    return " · ".join(f"{CAT_NAME[c]} +{lk(v)}" for c, v in best) + f" → {lean}"
+
+
+def fut_text(now: dict, past: dict) -> str:
+    if "fut" not in now or "fut" not in past:
+        return ""
+    (p, oi), (p0, oi0) = now["fut"], past["fut"]
+    if not oi - oi0 or not p - p0:
+        return "futures flat"
+    return "futures " + ("LONG BUILDUP" if p > p0 and oi > oi0 else "SHORT COVERING" if p > p0 else
+                         "SHORT BUILDUP" if oi > oi0 else "LONG UNWINDING") + f" ({p - p0:+.1f})"
+
+
 class Engine:
     def __init__(self, name: str, e: dict, st: dict, step: float):
         self.name, self.e, self.st, self.step = name, e, st, step
@@ -162,6 +216,9 @@ class Engine:
                     key = f"{t}|{k:g}"
                     low[key] = min(low.get(key, ltp), ltp)
         views = {t: side_view(snap, t, self.limit, self.step) for t in ("CE", "PE")}
+        p5 = ago(int(cfg(e, "GB_OI_MIN", 5)))
+        self.oi_line = f"OI+LTP {hm_min(hm) - hm_min(next(h for h, s in hist if s is p5))}m: " + \
+            oi_ltp_text(oi_ltp(snap, p5, self.step)) + (f" · {fut_text(snap, p5)}" if fut_text(snap, p5) else "")
         th = {t: (v["theta"] if v else 0.0) for t, v in views.items()}
         main = max(th, key=th.get) if any(th.values()) else None
         parts = []
@@ -232,7 +289,8 @@ class Engine:
                             if x > 2:
                                 events.append((f"💥 {name} {run_k:g} {t} now {mult:.1f}× ({x}×+)",
                                                [f"{name} {run_k:g} {t} ₹{run_low:g} → ₹{run_p:g} ({mult:.1f}×) · "
-                                                f"index {spot:,.1f} · trap {trap:g} {'crossed' if crossed else f'{dist:+.0f}'}"]))
+                                                f"index {spot:,.1f} · trap {trap:g} {'crossed' if crossed else f'{dist:+.0f}'}",
+                                                self.oi_line]))
                 if ss["stage"] in ("hunt", "blast") and run_k is not None:
                     pkv = peak.get(f"{t}|{run_k:g}", run_p)
                     if dist > 0 and run_p <= run_low + (pkv - run_low) / 2:
@@ -240,7 +298,7 @@ class Engine:
                                        [f"index {spot:,.1f} back {'below' if t == 'CE' else 'above'} the "
                                         f"{t} sellers' wall {trap:g} ({dist:.0f} pts away)",
                                         f"{run_k:g} {t} ₹{run_p:g} (peak ₹{pkv:g}, low ₹{run_low:g}) — "
-                                        f"gave back half · watching again in 10 min"]))
+                                        f"gave back half · watching again in 10 min", self.oi_line]))
                         ss.update(stage="watch", fail_at=hm)
             parts.append(f"{t}{'★' if t == main else ''}: theta {cr(v['theta'])} · cheap {v['cheap']:g} "
                          f"₹{cur[(v['cheap'], t)][0]:g} · trap {trap:g} OI {lk(toi)} ({dist:+.0f}) "
@@ -258,7 +316,7 @@ class Engine:
                   and st.get("flips", 0) < int(cfg(e, "GB_MAX_FLIPS", 2))):
                 st.update(main=main, moved_at=hm, flips=st.get("flips", 0) + 1)
                 events.append(self.trap_set(main, info, th, moved=True))
-        line = (f"[{hm}] {name} spot {spot:,.1f} · " + " | ".join(parts)
+        line = (f"[{hm}] {name} spot {spot:,.1f} · " + " | ".join(parts) + f" | {self.oi_line}"
                 + ("" if live else f" · (signals {self.frm}–{self.to})"))
         return events, line
 
@@ -288,6 +346,7 @@ class Engine:
                  f"running: {i['run_k']:g} {t} ₹{i['run_low']:g} → ₹{i['run_p']:g} ({i['mult']:.1f}× low)"
                  + (f" · volume {i['vol_x']:.1f}× avg" if i["vol_x"] else ""),
                  f"trap OI {lk(i['toi'])} · {'sellers covering' if i['covering'] else 'no covering yet'}",
+                 self.oi_line,
                  "watch for 💥 BLAST (2× and the wall breaks). Notify only."])
 
     def blast(self, t: str, tag: str, i: dict, crossed: bool) -> tuple:
@@ -296,6 +355,7 @@ class Engine:
                  + (f" · volume {i['vol_x']:.1f}× avg" if i["vol_x"] else ""),
                  f"{t} sellers' wall {i['trap']:g} {'CROSSED' if crossed else 'not crossed yet'}"
                  f"{' · sellers covering (OI falling, premium rising)' if i['covering'] else ''} · {tag}",
+                 self.oi_line,
                  "very fast and risky — premiums can fall back as fast. Notify only, no order placed."])
 
 
@@ -310,6 +370,8 @@ def load_hist(p: pathlib.Path) -> list[tuple[str, dict]]:
             s = snaps.setdefault(r["time"], {"spot": 0.0, "cur": {}, "nxt": {}})
             if r["type"] == "SPOT":
                 s["spot"] = float(r["ltp"])
+            elif r["type"] == "FUT":
+                s["fut"] = (float(r["ltp"]), float(r["oi"]))
             else:
                 s["cur" if r["exp"] == "cur" else "nxt"][(float(r["strike"]), r["type"])] = (
                     float(r["ltp"]), float(r["oi"]), float(r["vol"]))
@@ -326,10 +388,18 @@ def snapshot(kite, name: str, ins: dict, spot: float, e: dict) -> tuple[dict, fl
     legs = [l for l in ins["legs"] if l["strike"] in keep]
     q = {}
     keys = [f"{l['ex']}:{l['ts']}" for l in legs]
-    for i in range(0, len(keys), 400):
-        q.update(kite.quote(keys[i:i + 400]))
+    fk = f"{ins['fut']['ex']}:{ins['fut']['ts']}" if ins.get("fut") else None
+    if fk:
+        keys_all = keys + [fk]
+    else:
+        keys_all = keys
+    for i in range(0, len(keys_all), 400):
+        q.update(kite.quote(keys_all[i:i + 400]))
     snap = {"spot": spot, "cur": {}, "nxt": {}}
     rows = []
+    if fk and q.get(fk):
+        snap["fut"] = (float(q[fk].get("last_price") or 0), float(q[fk].get("oi") or 0))
+        rows.append(("", 0, "FUT", snap["fut"][0], snap["fut"][1], 0))
     for l, kq in zip(legs, keys):
         d = q.get(kq)
         if not d:
