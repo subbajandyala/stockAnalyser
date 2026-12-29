@@ -30,8 +30,12 @@ Alerts (09:30–15:00; expiry day of the watched expiry until 14:30):
    - option + premium, stop (index level and premium), target (the biggest OI wall), a suggestion
   OITR_BOOK_PCT / OITR_LOCK_PCT / OITR_LOCK_TRAIL (8): premium profit lock (0 = off) — half booked at +BOOK %, after
                    +LOCK % the rest exits TRAIL % under its peak (never under the entry); the Kite stop follows.
-  OITR_SKIP_TAGS   tags not alerted / traded at all, e.g. EARLY (off by default). Replay 14–28 Dec, 0.5 % slippage a
-                   side, 5 lots: EARLY 72 trades −₹1.08 L, STRONG 24 trades +₹44 k.
+  OITR_FAST_SEC    > 0: while a real trade is open its premium is checked every that many seconds for −25 %, +BOOK %
+                   and the lock (0 = off, once a minute). Index stops and OI exits stay on the minute scan.
+  OITR_TURN_LOTS   > 0: 🔀 TURN test entry with that many lots — NEUTRAL day, the index ran ≥ 0.2 % in 20 min to a
+                   low / high and turns back (0 = off). Not proven: 13 replay trades on liquid days.
+  OITR_SKIP_TAGS   tags not alerted / traded at all, e.g. EARLY (off by default). Live 23–28 Dec: EARLY 35 trades 26 %
+                   won. Replays are only valid on days the contracts really traded (check volume per minute).
   Skipped: index within 0.15 % of the opposite OI wall (no room), premiums not agreeing.
   While an alert is open, the same side does not alert again; the opposite side closes it (reversal).
 
@@ -423,6 +427,21 @@ def flow(rows: list[dict], e: dict) -> dict:
     return out
 
 
+def sharp_turn(rows: list[dict], bias_: str) -> tuple[str, float, float] | None:
+    """Neutral day only: the index ran ≥ 0.2 % to a 20-min low / high within the last 6 min and now turns back 0.06–
+    0.15 % with the last closes agreeing → (side, the turning point, the size of the run)."""
+    s = [r["spot"] for r in rows[-21:]]
+    if bias_ != "NEUTRAL" or len(s) < 21:
+        return None
+    x = s[-1]
+    for side, g in (("CE", 1), ("PE", -1)):
+        ext = min(s) if g > 0 else max(s)
+        if ext in s[-7:] and 0.06 <= g * (x - ext) / x * 100 <= 0.15 and g * (s[0] - ext) / x * 100 >= 0.2 \
+                and g * (x - s[-2]) > 0 and g * (s[-2] - s[-3]) >= 0:
+            return side, ext, s[0] - ext
+    return None
+
+
 def fresh5(rows: list[dict], e: dict) -> tuple[dict | None, float, float]:
     """The newest OI: day totals now vs OITR_FRESH_MIN (5) min ago on the same strike set → (past row, Δcalls, Δputs)."""
     now, fmin = rows[-1], cfg(e, "OITR_FRESH_MIN", 5) or 5
@@ -577,7 +596,8 @@ def suggest(side: str, kind: str, mtype: str, fut: str, tag: str, dist: float) -
     tips = []
     tips.append({"STRONG": "flow and day agree — normal size",
                  "EARLY": "15-min flow not confirmed yet — half size, add if the gap keeps moving",
-                 "AGAINST DAY": "against the day's writing — small size, book fast"}.get(tag, ""))
+                 "AGAINST DAY": "against the day's writing — small size, book fast",
+                 "TURN": "test entry against the last move — small size, book fast"}.get(tag, ""))
     if "BUYING" in mtype:
         tips.append("option buyers chasing — momentum, trail the stop")
     elif "WRITING" in mtype:
@@ -643,7 +663,7 @@ class Engine:
         # level that ended the ride — the nearest level at / beyond the exit price in the trade's direction
         e, sg = self.e, (1 if side == "CE" else -1)
         count = tr.get("reentries", 0)
-        if tr["prem"] and avg > tr["prem"] and icon not in ("❌ STOP", "⏰ EXIT") \
+        if tr["prem"] and avg > tr["prem"] and tr.get("tag") != "TURN" and icon not in ("❌ STOP", "⏰ EXIT") \
                 and count < int(cfg(e, "OITR_REENTRY_MAX", 2)) and e.get("OITR_REENTRY", "1") == "1":
             lv = [(x, nm) for x, nm in getattr(self, "lad", []) if sg * (x - spot) >= 0 and abs(x - spot) <= spot * 0.002]
             lvl, nm = (min(lv, key=lambda v: abs(v[0] - spot)) if lv else (spot, "exit price"))
@@ -655,6 +675,43 @@ class Engine:
                                                                          else 0.0, 1),
                          exit_why=icon, exit_spot=spot, peak=tr.get("peak"), parts=parts)
         del self.st["open"][side]
+
+    def profit(self, side: str, tr: dict, hm: str, spot: float, p_now: float, events: list) -> bool:
+        """Profit protection on the premium itself, for moves that turn before a level is reached: half booked at
+        +OITR_BOOK_PCT; once +OITR_LOCK_PCT was seen, what is left exits OITR_LOCK_TRAIL % under the peak.
+        → True when something was sold."""
+        e = self.e
+        bookp, lock = cfg(e, "OITR_BOOK_PCT", 0), cfg(e, "OITR_LOCK_PCT", 0)
+        if not p_now or not tr["prem"]:
+            return False
+        if bookp and tr["lots0"] > 1 and not tr.get("parts") and p_now >= tr["prem"] * (1 + bookp / 100):
+            self.close(side, tr, hm, spot, p_now, (tr["lots0"] + 1) // 2, "💰 LOT 1",
+                       f"premium up {(p_now / tr['prem'] - 1) * 100:.0f}% — half booked, the rest trails", events)
+            return True
+        if lock and tr.get("peak", 0.0) >= tr["prem"] * (1 + lock / 100):
+            floor = max(tr["prem"], tr["peak"] * (1 - cfg(e, "OITR_LOCK_TRAIL", 8) / 100))
+            if p_now <= floor:
+                self.close(side, tr, hm, spot, p_now, tr["lots"], "🔒 LOCK",
+                           f"premium peaked at ₹{tr['peak']:g} and fell to the profit lock ₹{floor:.2f}", events)
+                return True
+            if floor > tr.get("lock", 0.0) * 1.02:             # move the Kite stop up in steps of 2 %
+                events.append({"kind": "info", "tr": tr, "p_now": p_now, "trail": True,
+                               "quiet": "lock" in tr or bool(tr.get("parts")),
+                               "title": f"🔒 {self.name} {side} profit lock ₹{floor:.1f}",
+                               "lines": [f"🔒 {side} — {self.name} {tr['opt']} peak ₹{tr['peak']:g}: "
+                                         f"exits if the premium falls to ₹{floor:.2f}"]})
+                tr["lock"] = floor
+        return False
+
+    def fast(self, side: str, tr: dict, hm: str, spot: float, p_now: float, events: list) -> None:
+        """The premium exits between two scans (every OITR_FAST_SEC s): −25 %, half at +BOOK %, the profit lock."""
+        if not p_now or not tr["prem"]:
+            return
+        tr["last_p"], tr["peak"] = p_now, max(tr.get("peak", tr["prem"]), p_now)
+        if p_now <= tr["prem"] * 0.75:
+            self.close(side, tr, hm, spot, p_now, tr["lots"], "🚪 EXIT", "premium −25%", events)
+        else:
+            self.profit(side, tr, hm, spot, p_now, events)
 
     def run(self, rows: list[dict], per: dict, prev_per: dict, price, price_now,
             levels: list | None = None) -> tuple[list, dict, dict]:
@@ -759,26 +816,8 @@ class Engine:
                 else:
                     self.close(side, tr, hm, spot, p_now, tr["lots"], "🚪 EXIT", why, events)
                 continue
-            # profit protection on the premium itself, for moves that turn before a level is reached: book half at
-            # +OITR_BOOK_PCT, and once +OITR_LOCK_PCT was seen exit what is left OITR_LOCK_TRAIL % under the peak
-            bookp, lock = cfg(e, "OITR_BOOK_PCT", 0), cfg(e, "OITR_LOCK_PCT", 0)
-            if bookp and p_now and tr["prem"] and tr["lots0"] > 1 and not tr.get("parts") \
-                    and p_now >= tr["prem"] * (1 + bookp / 100):
-                self.close(side, tr, hm, spot, p_now, (tr["lots0"] + 1) // 2, "💰 LOT 1",
-                           f"premium up {(p_now / tr['prem'] - 1) * 100:.0f}% — half booked, the rest trails", events)
+            if self.profit(side, tr, hm, spot, p_now, events):
                 continue
-            if lock and p_now and tr["prem"] and tr.get("peak", 0.0) >= tr["prem"] * (1 + lock / 100):
-                floor = max(tr["prem"], tr["peak"] * (1 - cfg(e, "OITR_LOCK_TRAIL", 8) / 100))
-                if p_now <= floor:
-                    self.close(side, tr, hm, spot, p_now, tr["lots"], "🔒 LOCK",
-                               f"premium peaked at ₹{tr['peak']:g} and fell to the profit lock ₹{floor:.2f}", events)
-                    continue
-                if floor > tr.get("lock", 0.0) * 1.02:         # move the Kite stop up in steps of 2 %
-                    events.append({"kind": "info", "tr": tr, "p_now": p_now, "trail": True, "quiet": "lock" in tr or bool(tr.get("parts")),
-                                   "title": f"🔒 {self.name} {side} profit lock ₹{floor:.1f}",
-                                   "lines": [f"🔒 {side} — {self.name} {tr['opt']} peak ₹{tr['peak']:g}: "
-                                             f"exits if the premium falls to ₹{floor:.2f}"]})
-                    tr["lock"] = floor
             if tr.get("target") and sg * (spot - tr["target"]) >= -touch:
                 lvl, name = tr["target"], tr["target_name"]
                 tr["stop"], tr["stop_name"] = lvl - sg * buf, name          # a reversal from this level ends the ride
@@ -806,6 +845,10 @@ class Engine:
             cand.append(("JUMP", j["signal"], j))
         if f.get("signal"):
             cand.append(("FLOW", f["signal"], f))
+        turn = sharp_turn(rows, f["bias"]) if cfg(e, "OITR_TURN_LOTS", 0) and not cand else None
+        if turn:
+            cand.append(("TURN", turn[0], {"d_ce": f.get("d_ce", 0.0), "d_pe": f.get("d_pe", 0.0), "swing": turn[1],
+                                           "run": turn[2]}))
         blocked_note = (j or {}).get("blocked") or f.get("blocked")
         for side, rec in list(st.get("reentry", {}).items()):
             other, sg = ("PE" if side == "CE" else "CE"), (1 if side == "CE" else -1)
@@ -838,7 +881,7 @@ class Engine:
                 why_not = f"{side} already open"
             if not why_not and other in st["open"]:
                 why_not = f"{other} open — exits come from its levels"
-            cool = cfg(e, "OITR_JUMP_COOLDOWN", 10) if kind == "JUMP" else cfg(e, "OITR_COOLDOWN", 45)
+            cool = cfg(e, "OITR_JUMP_COOLDOWN", 10) if kind == "JUMP" else 5 if kind == "TURN" else cfg(e, "OITR_COOLDOWN", 45)
             last = st.get(f"last_{kind}_{side}")
             if not why_not and last and mins(last, hm) < cool and kind != "REENTRY":
                 why_not = "cooldown"
@@ -867,7 +910,9 @@ class Engine:
                 ("d_pe" in f and (f["d_pe"] - f["d_ce"] > 0) == (side == "CE"))
             tag = "STRONG" if flow_ok and day_ok else "AGAINST DAY" if f["bias"] != "NEUTRAL" and not day_ok \
                 else "EARLY"
-            if kind != "REENTRY" and tag in [x.strip().upper() for x in (e.get("OITR_SKIP_TAGS") or "").split(",")]:
+            if kind == "TURN":
+                tag = "TURN"
+            if kind not in ("REENTRY", "TURN") and tag in [x.strip().upper() for x in (e.get("OITR_SKIP_TAGS") or "").split(",")]:
                 print(f"  {self.name} {kind} {side} skipped: {tag} signal (OITR_SKIP_TAGS)")
                 continue
             opt, ts, tok, ex, prem = price(side, spot)
@@ -884,6 +929,8 @@ class Engine:
             lots0 = int(cfg(e, "OITR_LOTS", 2))
             if kind == "REENTRY":
                 lots0 = max(1, round(lots0 * cfg(e, "OITR_REENTRY_SIZE", 1)))
+            if kind == "TURN":
+                lots0 = max(1, int(cfg(e, "OITR_TURN_LOTS", 1)))
             t1, t1n = ahead[0]
             icon = "⚡" if kind == "JUMP" else "🔁" if kind == "REENTRY" else ("🟢" if side == "CE" else "🔴")
             lines = [f"{icon} BUY {side} — {self.name} {opt} @ ₹{prem:g}  [{tag}] · {lots0} lots",
@@ -891,6 +938,8 @@ class Engine:
                      (f"why: trend resumed — index back through {src['rec']['name']} {src['rec']['trig']:.0f} after "
                       f"the {src['rec']['exit']} exit in profit at {src['rec']['at']} (re-entry "
                       f"{src['rec']['count']} of {int(cfg(e, 'OITR_REENTRY_MAX', 2))})" if kind == "REENTRY" else
+                      f"why: sharp turn — index ran {-src['run']:+.0f} to {src['swing']:.0f} and is back "
+                      f"{spot - src['swing']:+.0f}" if kind == "TURN" else
                       f"why: {jump_text(src) if kind == 'JUMP' else flow_text(src)}"),
                      (f"15-min: {flow_text(f)}" if kind == "JUMP" else
                       f"day: {f['bias']} · CE chg {lakh(now['ce_chg'])} · PE chg {lakh(now['pe_chg'])} lots · "
@@ -918,7 +967,7 @@ class Engine:
                              "opt": opt, "ts": ts, "token": tok, "ex": ex, "prem": prem, "spot": spot})
             events.append({"kind": "alert", "alert": kind, "side": side, "tag": tag, "tr": st["open"][side],
                            "title": f"{icon} {self.name} BUY {side} — " + ("OI jump" if kind == "JUMP" else
-                                    "RE-ENTER, trend resumed" if kind == "REENTRY" else "15-min OI flow"),
+                                    "RE-ENTER, trend resumed" if kind == "REENTRY" else "sharp turn" if kind == "TURN" else "15-min OI flow"),
                            "lines": lines})
             break                                        # one alert per index per minute
         info = {"j": j, "f": f, "res": res, "sup": sup, "fut": fut, "blocked": blocked_note, "ladder": lad}
@@ -1403,13 +1452,64 @@ def do_orders(kite: KiteConnect, e: dict, state: dict, all_events: dict, lots_of
     # no paper trades: an alert that was not bought is dropped, so it cannot block the index's next alert
     for name in lots_of:
         for side, tr in list(state.get(name, {}).get("open", {}).items()):
-            if tr.get("pos"):
+            if (tr.get("pos") or {}).get("qty", 0) > 0:
                 continue
             del state[name]["open"][side]
+            if tr.get("pos"):                                   # bought, but nothing is left in Kite
+                parts = tr.get("parts") or []
+                n = sum(x["lots"] for x in parts)
+                avg = sum(x["prem"] * x["lots"] for x in parts) / n if n else tr.get("last_p") or 0.0
+                for L in state.get("_log", []):
+                    if L["index"] == name and L["time"] == tr["time"] and L["side"] == side and not L.get("exit"):
+                        L.update(exit=hm, exit_prem=round(avg, 2), exit_why="✋ CLOSED IN KITE", parts=parts, peak=tr.get("peak"),
+                                 exit_pnl=round((avg / tr["prem"] - 1) * 100, 1) if tr["prem"] else 0.0)
+                print(f"[{hm}] {name} {side} {tr['opt']}: no position left in Kite — trade closed")
+                continue
             for L in state.get("_log", []):
                 if L["index"] == name and L["time"] == tr["time"] and L["side"] == side and not L.get("exit"):
                     L["no_order"] = True
             print(f"[{hm}] {name} {side} {tr['opt']}: not bought — dropped, next alert can trade")
+
+
+def fast_exits(kite: KiteConnect, e: dict, state: dict, lots_of: dict, hm: str, topic: str, save, until: float,
+               dry: bool = False) -> None:
+    """Between two scans: the live premium of every held option each OITR_FAST_SEC s → −25 %, half at +BOOK %,
+    profit lock. Index stops and OI exits stay on the minute scan. Stops at `until`, before the next cron run."""
+    sec, errs = max(2.0, cfg(e, "OITR_FAST_SEC", 4)), 0
+    while time.time() + sec < until:
+        held = [(n, side, tr) for n in lots_of for side, tr in state.get(n, {}).get("open", {}).items()
+                if (tr.get("pos") or {}).get("qty", 0) > 0]
+        if not held and not state.get("_pending_sells"):
+            return
+        time.sleep(sec)
+        try:
+            q = kite.ltp([f"{tr['ex']}:{tr['ts']}" for _, _, tr in held] + [INDEX[n][1] for n in lots_of])
+        except Exception as ex_:
+            errs += 1
+            if errs in (1, 5):
+                print(f"[{hm}] fast exits: price check failed ({errs}) — {ex_!r}")
+            continue
+        evs: dict = {n: [] for n in lots_of}
+        for name, side, tr in held:
+            p = float((q.get(f"{tr['ex']}:{tr['ts']}") or {}).get("last_price") or 0)
+            spot = float((q.get(INDEX[name][1]) or {}).get("last_price") or tr.get("last_spot") or tr["spot"])
+            Engine(name, e, state[name], state.setdefault("_log", []), 0, False, lots_of[name]).fast(
+                side, tr, hm, spot, p, evs[name])
+        if not any(evs.values()) and not state.get("_pending_sells"):
+            continue
+        try:
+            if not dry:
+                do_orders(kite, e, state, evs, lots_of, hm)
+        except Exception as ex_:
+            print(f"[{hm}] fast exits: orders failed — {ex_!r}")
+            push(topic, "⚠️ OI trend orders failed", f"{hm} {ex_!r} — check Kite positions now")
+            return
+        finally:
+            save()
+        for ev in (x for v in evs.values() for x in v):
+            print(f"[{datetime.datetime.now(IST):%H:%M:%S}] fast: " + "\n".join(ev["lines"]))
+            if not dry and not ev.get("quiet"):
+                push(topic, ev["title"], "\n".join(ev["lines"]))
 
 
 def live(a, e: dict) -> None:
@@ -1602,6 +1702,12 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
     if not a.dry_run:
         base_p.write_text(json.dumps(base_s))
         state_p.write_text(json.dumps(state))
+        if e.get("OITR_AUTO_TRADE", "0") == "1" and cfg(e, "OITR_FAST_SEC", 0):
+            start = now.replace(second=0, microsecond=0, tzinfo=IST).timestamp()
+            try:
+                fast_exits(kite, e, state, lots_of, hm, topic, lambda: state_p.write_text(json.dumps(state)), start + 48)
+            except Exception as ex_:
+                print(f"[{hm}] fast exits failed — {ex_!r}")
 
 
 def write_csv(p: pathlib.Path, rows: list[dict]) -> None:
