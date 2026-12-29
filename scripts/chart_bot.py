@@ -1084,7 +1084,7 @@ def _scan_candles(symbols: list[str], state: dict, api_key: str, access_token: s
         if not (auto and symbol in _TRADE_SYMBOLS):
             if state.get(f"{today}:{symbol}:alerted_candle") != candle:
                 state[f"{today}:{symbol}:alerted_candle"] = candle
-                if ntfy_topic:
+                if ntfy_topic and _env_setting("CHART_SIGNAL_PUSH") != "0":
                     send_ntfy(f"Chart Bot: {symbol} {res['label']} → BUY {sig}", res["text"], ntfy_topic)
                 _append_chart_log(today, _setup_log_entry(now_ist, symbol, view, "signal only"))
             continue
@@ -1227,7 +1227,7 @@ def _scan_setups(symbols: list[str], state: dict, api_key: str, access_token: st
 
         if state.get(alert_key) != trig:
             state[alert_key] = trig
-            if ntfy_topic:
+            if ntfy_topic and _env_setting("CHART_SIGNAL_PUSH") != "0":
                 send_ntfy(f"Chart Bot: {symbol} {res['label']} → BUY {sig}",
                           "\n".join(res["reasons"]) + f"\nSpot {res['spot']:,.1f}  ({SETUP_TF}, {regime})",
                           ntfy_topic)
