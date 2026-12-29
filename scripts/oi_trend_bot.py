@@ -34,6 +34,7 @@ Alerts (09:30–15:00; expiry day of the watched expiry until 14:30):
                    and the lock (0 = off, once a minute). Index stops and OI exits stay on the minute scan.
   OITR_TURN_LOTS   > 0: 🔀 TURN test entry with that many lots — NEUTRAL day, the index ran ≥ 0.2 % in 20 min to a
                    low / high and turns back (0 = off). Not proven: 13 replay trades on liquid days.
+  OITR_EARLY_LOTS  > 0: EARLY signals buy at most that many lots (0 = OITR_LOTS).
   OITR_SKIP_TAGS   tags not alerted / traded at all, e.g. EARLY (off by default). Live 23–28 Dec: EARLY 35 trades 26 %
                    won. Replays are only valid on days the contracts really traded (check volume per minute).
   Skipped: index within 0.15 % of the opposite OI wall (no room), premiums not agreeing.
@@ -128,12 +129,30 @@ def cfg(e: dict, key: str, default: float) -> float:
         return float(default)
 
 
-def push(topic: str, title: str, body: str, prio: str = "high") -> None:
+def push(topic: str, title: str, body: str, prio: str = "high") -> bool:
+    """→ True when ntfy took it. A refused push is logged (429 = the free 250 messages a day are used up)."""
     try:
-        requests.post(f"https://ntfy.sh/{topic}", data=body.encode(),
-                      headers={"Title": title.encode(), "Priority": prio, "Tags": "bar_chart"}, timeout=10)
+        r = requests.post(f"https://ntfy.sh/{topic}", data=body.encode(),
+                          headers={"Title": title.encode(), "Priority": prio, "Tags": "bar_chart"}, timeout=10)
+        if r.ok:
+            return True
+        print(f"⚠️ PUSH NOT DELIVERED ({r.status_code}): {title}")
     except Exception as ex:
-        print(f"push failed: {ex}")
+        print(f"⚠️ PUSH NOT DELIVERED ({ex!r}): {title}")
+    return False
+
+
+def kite_read(fn, what: str, waits: tuple = (1.0, 2.5)):
+    """A read-only Kite call, tried again after each wait: "Too many requests" clears within a second or two.
+    Never for placing orders. Raises the last error."""
+    for w in (*waits, None):
+        try:
+            return fn()
+        except Exception as ex:
+            if w is None:
+                raise
+            print(f"{what}: {ex!r} — trying again in {w:g} s")
+            time.sleep(w)
 
 
 def lakh(lots: float) -> str:
@@ -931,6 +950,8 @@ class Engine:
                 lots0 = max(1, round(lots0 * cfg(e, "OITR_REENTRY_SIZE", 1)))
             if kind == "TURN":
                 lots0 = max(1, int(cfg(e, "OITR_TURN_LOTS", 1)))
+            if tag == "EARLY" and cfg(e, "OITR_EARLY_LOTS", 0):
+                lots0 = min(lots0, max(1, int(cfg(e, "OITR_EARLY_LOTS", 0))))
             t1, t1n = ahead[0]
             icon = "⚡" if kind == "JUMP" else "🔁" if kind == "REENTRY" else ("🟢" if side == "CE" else "🔴")
             lines = [f"{icon} BUY {side} — {self.name} {opt} @ ₹{prem:g}  [{tag}] · {lots0} lots",
@@ -1067,65 +1088,77 @@ def scorecard(kite: KiteConnect, log: list, day: datetime.date, minute_data=None
     return head + "\n" + "\n".join(lines), rows
 
 
+def trade_rs(L: dict) -> float:
+    """₹ of a closed trade: the Kite fills where the bot has them, else the alert premiums."""
+    ent, lot = L.get("fill") or L.get("prem") or 0.0, L.get("lot") or 1
+    parts = L.get("parts") or [{"prem": L.get("exit_prem") or 0.0, "lots": L.get("lots0") or 1}]
+    return sum(((x.get("fill") or x["prem"]) - ent) * lot * x["lots"] for x in parts if x["prem"]) if ent else 0.0
+
+
+def money(v: float) -> str:
+    return f"{'+' if v >= 0 else '−'}₹{abs(v):,.0f}"
+
+
 def day_report(log: list, day: datetime.date, ranges: dict) -> str:
-    """Every alert of the day: entry, exit, time held, index move, option result and ₹ for 1 lot."""
-    out, total, won, lost = [], 0.0, [], []
+    """Every alert of the day: entry, exit, time held, index move, option result and ₹ for the lots held.
+    REAL (bought in Kite) and PAPER trades are added up apart; alerts that were not bought count in neither."""
+    out, groups, reasons = [], {"REAL": [], "PAPER": []}, {}
     for i, L in enumerate(log, 1):
-        ent, lot = L.get("prem") or 0.0, L.get("lot") or 1
-        n0 = L.get("lots0") or 1
-        if L.get("exit"):
-            ex = L.get("exit_prem") or 0.0
-            parts = L.get("parts") or [{"time": L["exit"], "prem": ex, "lots": n0, "why": L.get("exit_why", ""),
-                                        "spot": L.get("exit_spot") or L["spot"]}]
-            rs = sum((x["prem"] - ent) * lot * x["lots"] for x in parts if x["prem"]) if ent else 0.0
-            pct = (ex / ent - 1) * 100 if ent and ex else 0.0
-            held = mins(L["time"], L["exit"])
-            mv = (L.get("exit_spot") or L["spot"]) - L["spot"]
-            against = (mv > 0) == (L["side"] == "PE") and mv != 0
-            best = ""
-            if L.get("peak") and ent and L["peak"] > ex * 1.02:
-                best = f" · best ₹{round(L['peak'], 2):g} ({(L['peak'] / ent - 1) * 100:+.0f}%)"
-            outs = "\n".join(f"   out {x['time']} {x['why']} ₹{x['prem']:g} ×{x['lots']} "
-                             f"({(x['prem'] / ent - 1) * 100 if ent and x['prem'] else 0:+.0f}%)" for x in parts)
-            out.append(f"{i}. {L['time']} {L['index']} {L['opt']} [{L['tag']}] ×{n0} lot{'s' if n0 > 1 else ''}\n"
-                       f"   in ₹{ent:g} · index {L['spot']:,.0f}\n{outs}{best}\n"
-                       f"   held {held // 60}h {held % 60}m · index {mv:+.0f}{' against' if against else ''} · "
-                       f"avg {pct:+.0f}% · {'+' if rs >= 0 else '−'}₹{abs(rs):,.0f}")
-            total += rs
-            (won if rs > 0 else lost).append(rs)
-        else:
+        kind = "REAL" if L.get("real") else "PAPER"
+        ent, n0 = L.get("fill") or L.get("prem") or 0.0, L.get("lots0") or 1
+        if L.get("no_order") or not L.get("exit"):
             out.append(f"{i}. {L['time']} {L['index']} {L['opt']} [{L['tag']}] in ₹{ent:g} · "
-                       + ("not bought" if L.get("no_order") else "still open"))
-    reasons: dict = {}
-    for L in log:
-        ent, lot = L.get("prem") or 0.0, L.get("lot") or 1
-        for x in (L.get("parts") or ([{"prem": L.get("exit_prem") or 0, "lots": L.get("lots0") or 1,
-                                       "why": L.get("exit_why", "")}] if L.get("exit") else [])):
-            r = reasons.setdefault(x["why"], [0, 0.0])
-            r[0] += 1
-            r[1] += (x["prem"] - ent) * lot * x["lots"] if ent and x["prem"] else 0.0
-    n_sell = sum(r[0] for r in reasons.values())
-    tail = ["", f"orders: {len(log)} buys · {n_sell} sells", "by exit reason:"] + \
-        [f"  {w or '?'}: {c} · {'+' if v >= 0 else '−'}₹{abs(v):,.0f}"
-         for w, (c, v) in sorted(reasons.items(), key=lambda kv: kv[1][1])]
-    head = [f"📋 OI trend report {day:%d %b} — per alert lots as shown"]
+                       + ("not bought" if L.get("no_order") else f"{kind} · still open"))
+            continue
+        ex = L.get("exit_prem") or 0.0
+        parts = L.get("parts") or [{"time": L["exit"], "prem": ex, "lots": n0, "why": L.get("exit_why", "")}]
+        rs = trade_rs(L)
+        groups[kind].append((L, rs))
+        out_p = [(x, x.get("fill") or x["prem"]) for x in parts]
+        n = sum(x["lots"] for x in parts)
+        avg = sum(p * x["lots"] for x, p in out_p) / n if n else 0.0
+        held = mins(L["time"], L["exit"])
+        mv = (L.get("exit_spot") or L["spot"]) - L["spot"]
+        against = (mv > 0) == (L["side"] == "PE") and mv != 0
+        best = ""
+        if L.get("peak") and ent and L["peak"] > avg * 1.02:
+            best = f" · best ₹{round(L['peak'], 2):g} ({(L['peak'] / ent - 1) * 100:+.0f}%)"
+        outs = "\n".join(f"   out {x['time']} {x['why']} ₹{p:g} ×{x['lots']} "
+                         f"({(p / ent - 1) * 100 if ent and p else 0:+.0f}%)" for x, p in out_p)
+        out.append(f"{i}. {L['time']} {L['index']} {L['opt']} [{L['tag']}] {kind} ×{n0} lot{'s' if n0 > 1 else ''}\n"
+                   f"   in ₹{ent:g} · index {L['spot']:,.0f}\n{outs}{best}\n"
+                   f"   held {held // 60}h {held % 60}m · index {mv:+.0f}{' against' if against else ''} · "
+                   f"avg {(avg / ent - 1) * 100 if ent and avg else 0:+.0f}% · {money(rs)}")
+        for x, p in out_p:
+            c = reasons.setdefault((kind, x["why"]), [0, 0.0])
+            c[0] += 1
+            c[1] += (p - ent) * (L.get("lot") or 1) * x["lots"] if ent and p else 0.0
+    head = [f"📋 OI trend report {day:%d %b}"]
     for n, (hi, lo, cl) in ranges.items():
         head.append(f"{n}: high {hi:,.1f} · low {lo:,.1f} · close {cl:,.1f}")
     if not log:
         return "\n".join(head + ["no alerts today"])
-    foot = (f"TOTAL {'+' if total >= 0 else '−'}₹{abs(total):,.0f} · {len(won)} winners "
-            f"(+₹{sum(won):,.0f}) · {len(lost)} losers (−₹{abs(sum(lost)):,.0f})")
-    tags = {}
-    for L in log:
-        if L.get("exit") and L.get("prem") and L.get("exit_prem"):
-            tags.setdefault(L["tag"], []).append((L["exit_prem"] - L["prem"]) * (L.get("lot") or 1)
-                                                 * (L.get("lots0") or 1))
-    by_tag = " · ".join(f"{t} {len(v)}: {'+' if sum(v) >= 0 else '−'}₹{abs(sum(v)):,.0f}" for t, v in tags.items())
-    return ("\n".join(head + [foot, by_tag]) + "\n\n" + "\n\n".join(out) + "\n".join(tail) +
-            "\n\npremiums = live prices at alert / exit; no brokerage or slippage")
+    for kind, g in groups.items():
+        if not g:
+            continue
+        won, lost = [v for _, v in g if v > 0], [v for _, v in g if v <= 0]
+        head.append(f"{kind} {money(sum(v for _, v in g))} · {len(won)} winners (+₹{sum(won):,.0f}) · "
+                    f"{len(lost)} losers (−₹{abs(sum(lost)):,.0f})")
+        tags: dict = {}
+        for L, v in g:
+            tags.setdefault(L["tag"], []).append(v)
+        head.append("   " + " · ".join(f"{t} {len(v)}: {money(sum(v))}" for t, v in tags.items()))
+    if not any(groups.values()):
+        head.append("no trade closed")
+    n_no = sum(1 for L in log if L.get("no_order"))
+    tail = ["", f"{len(log)} alerts · {sum(1 for L in log if L.get('real'))} bought in Kite · {n_no} not bought",
+            "by exit reason:"] + \
+        [f"  {k} {w or '?'}: {c} · {money(v)}" for (k, w), (c, v) in sorted(reasons.items(), key=lambda kv: kv[1][1])]
+    return ("\n".join(head) + "\n\n" + "\n\n".join(out) + "\n" + "\n".join(tail) +
+            "\n\nREAL = Kite fills where known, else the live price at the exit; no brokerage")
 
 
-def push_long(topic: str, title: str, body: str) -> None:
+def push_long(topic: str, title: str, body: str) -> bool:
     """ntfy keeps a message to ~4 KB: split on alert boundaries."""
     parts, cur = [], ""
     for block in body.split("\n\n"):
@@ -1135,8 +1168,9 @@ def push_long(topic: str, title: str, body: str) -> None:
         else:
             cur = f"{cur}\n\n{block}" if cur else block
     parts.append(cur)
-    for i, ptxt in enumerate(parts, 1):
-        push(topic, title + (f" ({i}/{len(parts)})" if len(parts) > 1 else ""), ptxt, "default")
+    ok = [push(topic, title + (f" ({i}/{len(parts)})" if len(parts) > 1 else ""), ptxt, "default")
+          for i, ptxt in enumerate(parts, 1)]
+    return all(ok)
 
 
 def send_report(e: dict, today: datetime.date, dry: bool = False) -> None:
@@ -1153,18 +1187,23 @@ def send_report(e: dict, today: datetime.date, dry: bool = False) -> None:
             if sp_:
                 ranges[n] = (max(sp_), min(sp_), sp_[-1])
     text = day_report(log, today, ranges)
-    print(text)
+    tries = state.get("_report_tries", 0)
+    if not tries or state.get("_report"):              # a retry does not print it again
+        print(text)
     if not dry:
         # alerts as separate blocks so a long day splits cleanly
-        push_long(e.get("OITR_TOPIC") or "oi-change-alert-index", f"📋 OI trend report {today:%d %b}",
-                  text)
-        if log:
+        sent = push_long(e.get("OITR_TOPIC") or "oi-change-alert-index", f"📋 OI trend report {today:%d %b}",
+                         text)
+        state["_report_tries"] = tries + 1
+        if log and not tries:
             try:
                 _, rows = scorecard(kite_of(e), log, today)
                 write_csv(day / "scorecard.csv", rows)
             except Exception as ex:
                 print(f"scorecard.csv: {ex}")
-        state["_report"] = True
+        state["_report"] = sent                      # not delivered: tried again every 10 min until 16:30
+        if day.exists():
+            (day / "report.txt").write_text(text)
         if sp.exists():
             sp.write_text(json.dumps(state))
 
@@ -1210,13 +1249,17 @@ def buy_trade(kite: KiteConnect, e: dict, tr: dict, lot: int, product: str) -> s
     OITR_SAFETY_SL % below as a safety net (the bot's own level exits come first). Fills go in tr["pos"]."""
     ts, ex = tr["ts"], tr["ex"]
     try:
-        q = kite.quote([f"{ex}:{ts}"])[f"{ex}:{ts}"]
+        q = kite_read(lambda: kite.quote([f"{ex}:{ts}"]), f"{ts} price before the order")[f"{ex}:{ts}"]
+    except Exception as ex_:
+        return f"no order — ⚠️ price check failed ({ex_})"
+    qty = 0
+    try:
         ask = float(((q.get("depth") or {}).get("sell") or [{}])[0].get("price") or 0)
         ref = max(ask, float(q.get("last_price") or 0))
         price = tick(ref * 1.005)
         cap = int(tr.get("lots0") or cfg(e, "OITR_LOTS", 2))
         try:                                             # as many lots as the funds cover, up to OITR_LOTS
-            m = kite.margins(segment="equity")
+            m = kite_read(lambda: kite.margins(segment="equity"), "funds check", (1.0,))
             avail = float(m.get("net") or m.get("available", {}).get("live_balance") or 0)
             n = min(cap, int(avail // (lot * price * 1.02)))
         except Exception as ex_:
@@ -1226,6 +1269,7 @@ def buy_trade(kite: KiteConnect, e: dict, tr: dict, lot: int, product: str) -> s
             return (f"no order — funds ₹{avail:,.0f} < 1 lot ({lot} × ₹{price:g} = ₹{lot * price:,.0f})"
                     if avail is not None else "no order — no funds")
         qty = lot * n
+        tr["sent"] = True                                # an order went to Kite: counts for OITR_MAX_ORDERS
         oid = kite.place_order(variety=kite.VARIETY_REGULAR, exchange=ex, tradingsymbol=ts,
                                transaction_type=kite.TRANSACTION_TYPE_BUY, quantity=qty, product=product,
                                order_type=kite.ORDER_TYPE_LIMIT, price=price, tag="oitrend")
@@ -1253,14 +1297,17 @@ def buy_trade(kite: KiteConnect, e: dict, tr: dict, lot: int, product: str) -> s
     return txt
 
 
-def sell_qty(kite: KiteConnect, ts: str, ex: str, qty: int, product: str) -> tuple[int, str]:
-    """LIMIT SELL up to qty (never more than the open position) at LTP − 2 % → (sold, text)."""
-    have = net_qty(kite, ts, product)
+def sell_qty(kite: KiteConnect, ts: str, ex: str, qty: int, product: str, got: dict | None = None) -> tuple[int, str]:
+    """LIMIT SELL up to qty (never more than the open position) at LTP − 2 % → (sold, text); got["avg"] = fill."""
+    try:
+        have = kite_read(lambda: net_qty(kite, ts, product), f"{ts} position check")
+    except Exception as ex_:
+        return 0, f"sell ✗ {ts} {qty} — position check failed ({ex_})"
     qty = min(qty, have)
     if qty <= 0:
         return 0, f"no open position in {ts} (already closed)"
     try:
-        ltp = float(kite.ltp([f"{ex}:{ts}"])[f"{ex}:{ts}"]["last_price"])
+        ltp = float(kite_read(lambda: kite.ltp([f"{ex}:{ts}"]), f"{ts} price before the sell")[f"{ex}:{ts}"]["last_price"])
         oid = kite.place_order(variety=kite.VARIETY_REGULAR, exchange=ex, tradingsymbol=ts,
                                transaction_type=kite.TRANSACTION_TYPE_SELL, quantity=qty, product=product,
                                order_type=kite.ORDER_TYPE_LIMIT, price=max(0.05, tick(ltp * 0.98)), tag="oitrend")
@@ -1269,6 +1316,8 @@ def sell_qty(kite: KiteConnect, ts: str, ex: str, qty: int, product: str) -> tup
     status, why, avg, filled = order_wait(kite, oid)
     if not filled:
         return 0, f"sell ✗ {ts} {qty} — {status}" + (f": {why}" if why else "")
+    if got is not None:
+        got["avg"] = avg
     return filled, f"order ✓ SELL {ts} {filled} @ ₹{avg:g}" + (f" (of {qty})" if filled < qty else "")
 
 
@@ -1327,7 +1376,10 @@ def sell_trade(kite: KiteConnect, tr: dict, lots: int, final: bool, pending: lis
         except Exception:
             pass
         pos["sl_oid"] = None
-    sold, txt = sell_qty(kite, tr["ts"], tr["ex"], want, pos["product"])
+    got: dict = {}
+    sold, txt = sell_qty(kite, tr["ts"], tr["ex"], want, pos["product"], got)
+    if sold == want and got.get("avg") and tr.get("parts"):
+        tr["parts"][-1]["fill"] = got["avg"]               # the real sell price, for the report
     pos["qty"] -= sold
     if sold < want and "no open position" not in txt:
         pending.append({"ts": tr["ts"], "ex": tr["ex"], "qty": want - sold, "product": pos["product"]})
@@ -1340,6 +1392,27 @@ def sell_trade(kite: KiteConnect, tr: dict, lots: int, final: bool, pending: lis
         except Exception as ex_:
             txt += f"\n⚠️ safety stop not re-placed ({ex_})"
     return txt
+
+
+def exit_price(orders: list, tr: dict, sold: int, sl_hit: bool) -> float:
+    """Average price of the `sold` qty that closed this trade: the filled Kite stop, else the latest hand sells of
+    the option since the entry — not every sell of the day, the option may have been traded by hand before. 0 = n/a."""
+    sid = str((tr.get("pos") or {}).get("sl_oid"))
+
+    def at(o) -> str:                                      # "YYYY-MM-DD HH:MM:SS" sorts by time
+        return str(o.get("exchange_timestamp") or o.get("order_timestamp") or "")
+
+    sells = [o for o in orders if o.get("tradingsymbol") == tr["ts"] and o.get("transaction_type") == "SELL"
+             and int(o.get("filled_quantity") or 0) > 0 and at(o)[11:16] >= tr["time"]
+             and (str(o.get("order_id")) == sid if sl_hit else o.get("tag") != "oitrend")]
+    left, total = sold, 0.0
+    for o in sorted(sells, key=at, reverse=True):
+        n = min(left, int(o["filled_quantity"]))
+        total += float(o.get("average_price") or 0) * n
+        left -= n
+        if not left:
+            break
+    return round(total / (sold - left), 2) if sold > left else 0.0
 
 
 def sync_manual(kite: KiteConnect, state: dict, names: list, hm: str, spots: dict) -> list:
@@ -1362,14 +1435,11 @@ def sync_manual(kite: KiteConnect, state: dict, names: list, hm: str, spots: dic
             orders = kite.orders()
         sl_hit = any(str(o.get("order_id")) == str(pos.get("sl_oid")) and o.get("status") == "COMPLETE"
                      for o in orders)
-        sells = [o for o in orders if o.get("tradingsymbol") == tr["ts"] and o.get("transaction_type") == "SELL"
-                 and o.get("status") == "COMPLETE" and (o.get("tag") != "oitrend" or sl_hit)]
-        q = sum(int(o.get("filled_quantity") or 0) for o in sells)
-        px = sum(float(o.get("average_price") or 0) * int(o.get("filled_quantity") or 0) for o in sells) / q if q \
-            else float(kite.ltp([f"{tr['ex']}:{tr['ts']}"])[f"{tr['ex']}:{tr['ts']}"]["last_price"])
-        px = round(px, 2)
-        icon = "🛟 KITE SL" if sl_hit else "✋ MANUAL"
         sold = pos["qty"] - have
+        px = exit_price(orders, tr, sold, sl_hit)
+        if not px:
+            px = round(float(kite.ltp([f"{tr['ex']}:{tr['ts']}"])[f"{tr['ex']}:{tr['ts']}"]["last_price"]), 2)
+        icon = "🛟 KITE SL" if sl_hit else "✋ MANUAL"
         pnl = (px / tr["prem"] - 1) * 100 if tr.get("prem") else 0.0
         if have == 0:                                      # all gone: close the trade
             if pos.get("sl_oid") and not sl_hit:
@@ -1412,8 +1482,8 @@ def do_orders(kite: KiteConnect, e: dict, state: dict, all_events: dict, lots_of
     product = "NRML" if (e.get("OITR_PRODUCT") or "MIS").upper() == "NRML" else "MIS"
     allow = [x.strip().upper() for x in (e.get("OITR_TRADE_NAMES") or "NIFTY,SENSEX").split(",") if x.strip()]
     pending = state.setdefault("_pending_sells", [])
-    retry, pending[:] = list(pending), []
-    for p in retry:                                          # sells that did not fill last minute
+    for p in list(pending):                                  # sells that did not fill last minute
+        pending.remove(p)
         sold, txt = sell_qty(kite, p["ts"], p["ex"], p["qty"], p["product"])
         print(f"[{hm}] retry: {txt}")
         if sold < p["qty"] and "no open position" not in txt:
@@ -1430,16 +1500,32 @@ def do_orders(kite: KiteConnect, e: dict, state: dict, all_events: dict, lots_of
                 elif state.get("_orders", 0) >= max_orders:
                     txt = f"no order — {max_orders} orders already today (OITR_MAX_ORDERS)"
                 else:
-                    state["_orders"] = state.get("_orders", 0) + 1
-                    txt = buy_trade(kite, e, tr, lots_of[name], product)
+                    try:
+                        txt = buy_trade(kite, e, tr, lots_of[name], product)
+                    except Exception as ex_:
+                        txt = f"⚠️ order step failed ({ex_!r}) — check Kite"
+                    if tr.pop("sent", None):                    # no funds / no price: nothing sent, not counted
+                        state["_orders"] = state.get("_orders", 0) + 1
                     got = (tr.get("pos") or {}).get("qty", 0) // lots_of[name]
+                    if got:
+                        for L in state.get("_log", []):
+                            if L["index"] == name and L["time"] == tr["time"] and L["side"] == ev["side"]:
+                                L.update(real=True, fill=tr["pos"]["fill"])
                     if got and got != tr["lots"]:               # funds bought fewer lots: exits must count the real ones
                         tr["lots"] = tr["lots0"] = got
                         for L in state.get("_log", []):
                             if L["index"] == name and L["time"] == tr["time"] and L["side"] == ev["side"]:
                                 L["lots0"] = got
+                if not (tr.get("pos") or {}).get("qty", 0):
+                    ev["title"] = f"⚪ NOT BOUGHT — {name} {ev['side']} signal"
             elif ev["kind"] == "exit":
-                txt = sell_trade(kite, tr, ev["lots"], ev["final"], pending, e, ev.get("p_now") or 0.0)
+                try:
+                    txt = sell_trade(kite, tr, ev["lots"], ev["final"], pending, e, ev.get("p_now") or 0.0)
+                except Exception as ex_:
+                    txt = f"⚠️ sell step failed ({ex_!r}) — check Kite positions now"
+                    pos = tr.get("pos") or {}
+                    if ev["final"] and pos.get("qty", 0) > 0 and not any(p["ts"] == tr["ts"] for p in pending):
+                        pending.append({"ts": tr["ts"], "ex": tr["ex"], "qty": pos["qty"], "product": pos["product"]})
             elif ev.get("trail"):
                 txt = trail_stop(kite, e, tr, ev.get("p_now") or 0.0)
                 if not txt:
@@ -1472,14 +1558,14 @@ def do_orders(kite: KiteConnect, e: dict, state: dict, all_events: dict, lots_of
 
 
 def fast_exits(kite: KiteConnect, e: dict, state: dict, lots_of: dict, hm: str, topic: str, save, until: float,
-               dry: bool = False) -> None:
+               dry: bool = False, paper: bool = False) -> None:
     """Between two scans: the live premium of every held option each OITR_FAST_SEC s → −25 %, half at +BOOK %,
     profit lock. Index stops and OI exits stay on the minute scan. Stops at `until`, before the next cron run."""
     sec, errs = max(2.0, cfg(e, "OITR_FAST_SEC", 4)), 0
     while time.time() + sec < until:
         held = [(n, side, tr) for n in lots_of for side, tr in state.get(n, {}).get("open", {}).items()
-                if (tr.get("pos") or {}).get("qty", 0) > 0]
-        if not held and not state.get("_pending_sells"):
+                if paper or (tr.get("pos") or {}).get("qty", 0) > 0]
+        if not held and (paper or not state.get("_pending_sells")):
             return
         time.sleep(sec)
         try:
@@ -1495,10 +1581,10 @@ def fast_exits(kite: KiteConnect, e: dict, state: dict, lots_of: dict, hm: str, 
             spot = float((q.get(INDEX[name][1]) or {}).get("last_price") or tr.get("last_spot") or tr["spot"])
             Engine(name, e, state[name], state.setdefault("_log", []), 0, False, lots_of[name]).fast(
                 side, tr, hm, spot, p, evs[name])
-        if not any(evs.values()) and not state.get("_pending_sells"):
+        if not any(evs.values()) and (paper or not state.get("_pending_sells")):
             continue
         try:
-            if not dry:
+            if not dry and not paper:
                 do_orders(kite, e, state, evs, lots_of, hm)
         except Exception as ex_:
             print(f"[{hm}] fast exits: orders failed — {ex_!r}")
@@ -1517,7 +1603,8 @@ def live(a, e: dict) -> None:
     today, hm = now.date(), now.strftime("%H:%M")
     if now.weekday() < 5 and datetime.time(16, 0) <= now.time() < datetime.time(16, 30) and not a.force:
         sp = DATA / str(today) / "state.json"
-        if sp.exists() and not json.loads(sp.read_text()).get("_report"):
+        rs = json.loads(sp.read_text()) if sp.exists() else {"_report": True}
+        if not rs.get("_report") and (not rs.get("_report_tries") or now.minute % 10 == 0):
             send_report(e, today, a.dry_run)
         return
     if not a.force and (now.weekday() >= 5 or not RUN_FROM <= now.time() <= RUN_TO):
@@ -1561,6 +1648,7 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
     if not state_p.exists() and not a.dry_run:
         print(f"===== OI trend {today} ({today:%A}) =====")        # day marker for scripts/oilog.sh day <date>
     all_events, infos, nows, lots_of = {}, {}, {}, {}
+    live_p: dict = {}                                    # premiums of the open trades, this scan
     if e.get("OITR_AUTO_TRADE", "0") == "1" and not a.dry_run:
         try:
             for title, lines in sync_manual(kite, state, names, hm,
@@ -1639,21 +1727,23 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
                 bk = min({l["strike"] for l in buy}, key=lambda x: abs(x - spot_))
                 lg = next(l for l in buy if l["strike"] == bk)
                 try:
-                    qq = kite.quote([f"{_ex}:{lg['ts']}"])[f"{_ex}:{lg['ts']}"]
+                    qq = kite_read(lambda: kite.quote([f"{_ex}:{lg['ts']}"]), f"[{hm}] {lg['ts']} entry premium")[f"{_ex}:{lg['ts']}"]
                     pr = float(((qq.get("depth") or {}).get("sell") or [{}])[0].get("price") or qq["last_price"])
                 except Exception:
                     pr = 0.0
                 return f"{bk:g} {side} ({_buy})", lg["ts"], lg["token"], _ex, pr
 
             def price_now(tr):
-                for attempt in (1, 2):                  # 0 switches the premium exits off for this minute: retry once
+                key = f"{tr['ex']}:{tr['ts']}"          # 0 would switch the premium exits off for this minute
+                if key not in live_p:                   # every open trade in one request, each scan
+                    ks = sorted({key} | {f"{t['ex']}:{t['ts']}" for m in names
+                                         for t in state.get(m, {}).get("open", {}).values()})
                     try:
-                        return float(kite.ltp([f"{tr['ex']}:{tr['ts']}"])[f"{tr['ex']}:{tr['ts']}"]["last_price"])
+                        q_ = kite_read(lambda: kite.ltp(ks), f"[{hm}] open premiums", (1.0, 2.5, 4.0))
+                        live_p.update({k: float(v["last_price"]) for k, v in q_.items()})
                     except Exception as ex_:
-                        print(f"[{hm}] {tr['ts']}: premium check failed ({attempt}/2) — {ex_!r}")
-                        if attempt == 1:
-                            time.sleep(1)
-                return 0.0
+                        print(f"[{hm}] {tr['ts']}: ⚠️ premium n/a, premium exits wait for the next check — {ex_!r}")
+                return live_p.get(key, 0.0)
 
             cache = {"piv": [tuple(x) for x in st["piv"]]} if st.get("piv_day") == str(today) and st.get("piv") else {}
             try:
@@ -1702,10 +1792,11 @@ def _live(a, e, now, today, hm, names, kite, day) -> None:
     if not a.dry_run:
         base_p.write_text(json.dumps(base_s))
         state_p.write_text(json.dumps(state))
-        if e.get("OITR_AUTO_TRADE", "0") == "1" and cfg(e, "OITR_FAST_SEC", 0):
+        if cfg(e, "OITR_FAST_SEC", 0):                     # paper trades too, so they show what real ones would do
             start = now.replace(second=0, microsecond=0, tzinfo=IST).timestamp()
             try:
-                fast_exits(kite, e, state, lots_of, hm, topic, lambda: state_p.write_text(json.dumps(state)), start + 48)
+                fast_exits(kite, e, state, lots_of, hm, topic, lambda: state_p.write_text(json.dumps(state)), start + 48,
+                           paper=e.get("OITR_AUTO_TRADE", "0") != "1")
             except Exception as ex_:
                 print(f"[{hm}] fast exits failed — {ex_!r}")
 
