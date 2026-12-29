@@ -23,13 +23,15 @@ Every minute (records from 09:16, signals GB_FROM 12:00 – GB_TO 15:20):
       🪤 TRAP SET   at GB_FROM: both sides, the main one marked (again only if the other side gets ≥ GB_FLIP_RATIO
                     (1.3) × the theta, ≤ 1 / 30 min, ≤ GB_MAX_FLIPS (2) a day, no hunt running)
       🎯 HUNT ON    index within GB_NEAR_PCT (0.25) % of the trap strike, or moved GB_MOVE_PCT (0.15) % towards
-                    it in 10 min — and the "running" option (the nearest strike that was cheap since 12:00)
-                    is ≥ GB_HUNT_X (1.5) × its low since 12:00
-      💥 GAMMA BLAST running option ≥ GB_BLAST_X (2) × its low, and the index crossed the trap strike or the
-                    sellers there are covering (trap-strike OI down ≥ GB_COVER_PCT (3) % in 5 min, premium up)
-                    · follow-ups at 3×, 5×, 10×
+                    it in 10 min, and moving towards it now (GB_PUSH_PCT (0.04) % in 5 min) — and the "running"
+                    option (the nearest strike that was cheap in the last GB_LOW_MIN (30) min) is
+                    ≥ GB_HUNT_X (1.5) × its low of those minutes
+      💥 GAMMA BLAST running option ≥ GB_BLAST_X (2) × that low, and the index crossed the trap strike (also a
+                    wall that was the trap in the last GB_WALL_MIN (10) min) or the sellers there are covering
+                    (trap-strike OI down ≥ GB_COVER_PCT (3) % in 5 min, premium up) · follow-ups at 3×, 5×, 10×
       ❎ FAILED      after HUNT/BLAST the index is back on the near side of the trap strike and the running
-                    option gave back half its rise → the side returns to watching (10-min pause)
+                    option gave back half its rise in this hunt → no new HUNT for 10 min; a BLAST that crosses
+                    the wall is still pushed
 
 Information only (not a trigger): OI+LTP over the last GB_OI_MIN (5) min on ATM ± 5 strikes — call/put writing,
 buying, short covering, long unwinding with the lean (UP / DOWN / mixed) — and the futures (buildup / covering /
@@ -52,8 +54,10 @@ import json
 import pathlib
 import sys
 
+import requests
+
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from oi_trend_bot import INDEX, IST, cfg, env, kite_of, push  # noqa: E402  (small shared helpers)
+from oi_trend_bot import INDEX, IST, cfg, env, kite_of  # noqa: E402  (small shared helpers)
 
 ROOT = pathlib.Path(__file__).parent.parent
 DATA = ROOT / "data" / "gamma"
@@ -62,6 +66,20 @@ COLS = ["time", "exp", "strike", "type", "ltp", "oi", "vol"]
 
 
 # ───────────────────────── small helpers ─────────────────────────
+
+def push(topic: str, title: str, body: str) -> bool:
+    """ntfy push; 💥 at top priority. A refused push is logged (429 = the free 250 messages a day are used up)."""
+    try:
+        r = requests.post(f"https://ntfy.sh/{topic}", data=body.encode(), timeout=10,
+                          headers={"Title": title.encode(), "Priority": "max" if "💥" in title else "high",
+                                   "Tags": "bar_chart"})
+        if r.ok:
+            return True
+        print(f"⚠️ PUSH NOT DELIVERED ({r.status_code}): {title}")
+    except Exception as ex:
+        print(f"⚠️ PUSH NOT DELIVERED ({ex!r}): {title}")
+    return False
+
 
 def hm_min(a: str) -> int:
     h, m = a.split(":")
@@ -209,12 +227,12 @@ class Engine:
         ago = lambda m: next((s for h, s in reversed(hist) if hm_min(hm) - hm_min(h) >= m), hist[0][1])  # noqa
         live = hm_min(self.frm) <= hm_min(hm) <= hm_min(self.to)
         events: list = []
-        low, peak = st.setdefault("low", {}), st.setdefault("peak", {})
-        if live:
-            for (k, t), (ltp, _oi, _v) in cur.items():
-                if ltp > 0:
-                    key = f"{t}|{k:g}"
-                    low[key] = min(low.get(key, ltp), ltp)
+        lows: dict = {"CE": {}, "PE": {}}                    # each strike's low over the last GB_LOW_MIN minutes
+        for h, s in hist:
+            if hm_min(hm) - hm_min(h) <= cfg(e, "GB_LOW_MIN", 30):
+                for (k, t), (ltp, _oi, _v) in s["cur"].items():
+                    if ltp > 0 and (k, t) in cur:
+                        lows[t][k] = min(lows[t].get(k, ltp), ltp)
         views = {t: side_view(snap, t, self.limit, self.step) for t in ("CE", "PE")}
         p5 = ago(int(cfg(e, "GB_OI_MIN", 5)))
         self.oi_line = f"OI+LTP {hm_min(hm) - hm_min(next(h for h, s in hist if s is p5))}m: " + \
@@ -230,8 +248,13 @@ class Engine:
                 parts.append(f"{t}: no strike ≤ ₹{self.limit:g}")
                 continue
             ss = st.setdefault("side", {}).setdefault(t, {"stage": "watch"})
-            if ss["stage"] == "watch" or "trap" not in ss:
-                ss["trap"] = v["trap"]                       # frozen once a hunt starts
+            if ss["stage"] == "watch" or "trap" not in ss:       # frozen once a hunt starts
+                # a wall the index has just broken stays the trap for GB_WALL_MIN — the chain's own trap strike
+                # is always out of the money, so it jumps to the next strike the moment a wall breaks
+                walls = [w for w in ss.get("walls", []) if 0 < hm_min(hm) - hm_min(w[0]) <= cfg(e, "GB_WALL_MIN", 10)]
+                broke = [w[1] for w in walls if sg * (w[1] - spot) <= 0]
+                ss["trap"] = broke[-1] if broke else v["trap"]
+                ss["walls"] = walls + [[hm, v["trap"]]]
             trap = ss["trap"]
             tp, toi, _ = cur.get((trap, t), (0, 0, 0))
             bp, boi, _ = base["cur"].get((trap, t), (tp, toi, 0))
@@ -242,17 +265,17 @@ class Engine:
             dist = sg * (trap - spot)                        # > 0: trap not reached yet
             # the running option: the nearest strike of this side that was cheap since GB_FROM
             run_k, mult, run_p, run_low = None, 0.0, 0.0, 0.0
-            cands = [(k, low[f"{t}|{k:g}"]) for (k, tt) in cur if tt == t and f"{t}|{k:g}" in low
-                     and 0.5 <= low[f"{t}|{k:g}"] <= self.limit]
-            if ss["stage"] in ("hunt", "blast") and (ss.get("run"), t) in cur and f"{t}|{ss['run']:g}" in low:
-                run_k, run_low = ss["run"], low[f"{t}|{ss['run']:g}"]      # locked while hunting
+            low = lows[t]
+            cands = [(k, low[k]) for k in low if cfg(e, "GB_MIN_LOW", 1) <= low[k] <= self.limit]
+            if ss["stage"] in ("hunt", "blast") and (ss.get("run"), t) in cur and ss.get("low"):
+                run_k, run_low = ss["run"], ss["low"]        # locked while hunting
             elif cands:
                 run_k, run_low = min(cands, key=lambda c: abs(c[0] - spot))
             if run_k is not None:
                 run_p = cur[(run_k, t)][0]
                 mult = run_p / run_low if run_low else 0.0
-                pk = f"{t}|{run_k:g}"
-                peak[pk] = max(peak.get(pk, run_p), run_p)
+                if ss["stage"] != "watch":
+                    ss["peak"] = max(ss.get("peak", run_p), run_p)         # of this hunt only
             past5, past10 = ago(5), ago(10)
             moved = sg * (spot - past10["spot"])
             p5, oi5, _ = past5["cur"].get((trap, t), (tp, toi, 0))
@@ -267,32 +290,34 @@ class Engine:
                            mult=mult, run_p=run_p, run_low=run_low, moved=moved, covering=covering, vol_x=vol_x)
             near = dist <= spot * cfg(e, "GB_NEAR_PCT", 0.25) / 100 or moved >= spot * cfg(e, "GB_MOVE_PCT", 0.15) / 100
             crossed = dist <= 0
+            toward = sg * (spot - past5["spot"]) >= spot * cfg(e, "GB_PUSH_PCT", 0.04) / 100     # moving there now
             tag = "MAIN TRAP" if t == main else "other side"
             if live:
                 stage = ss["stage"]
+                # after FAILED: 10 min without a new HUNT — a real break of the wall (BLAST) is never held back
                 cool = ss.get("fail_at") and hm_min(hm) - hm_min(ss["fail_at"]) < 10
-                if stage in ("watch",) and not cool and run_k is not None:
-                    if mult >= cfg(e, "GB_BLAST_X", 2) and (crossed or covering) and (near or crossed):
-                        ss.update(stage="blast", hunt_spot=past10["spot"], at=hm, run=run_k, xs=[])
+                if stage in ("watch",) and run_k is not None and toward:
+                    if mult >= cfg(e, "GB_BLAST_X", 2) and (crossed or (covering and near and not cool)):
+                        ss.update(stage="blast", at=hm, run=run_k, low=run_low, peak=run_p, xs=[])
                         events.append(self.blast(t, tag, info[t], crossed))
-                    elif mult >= cfg(e, "GB_HUNT_X", 1.5) and near:
-                        ss.update(stage="hunt", hunt_spot=past10["spot"], at=hm, run=run_k)
+                    elif mult >= cfg(e, "GB_HUNT_X", 1.5) and near and not cool:
+                        ss.update(stage="hunt", at=hm, run=run_k, low=run_low, peak=run_p)
                         events.append(self.hunt(t, tag, info[t]))
                 elif stage == "hunt":
                     if mult >= cfg(e, "GB_BLAST_X", 2) and (crossed or covering):
                         ss.update(stage="blast", xs=[])
                         events.append(self.blast(t, tag, info[t], crossed))
                 if ss["stage"] == "blast":
-                    for x in (3, 5, 10):
-                        if mult >= x and x not in ss.setdefault("xs", []):
-                            ss["xs"].append(x)
-                            if x > 2:
-                                events.append((f"💥 {name} {run_k:g} {t} now {mult:.1f}× ({x}×+)",
-                                               [f"{name} {run_k:g} {t} ₹{run_low:g} → ₹{run_p:g} ({mult:.1f}×) · "
-                                                f"index {spot:,.1f} · trap {trap:g} {'crossed' if crossed else f'{dist:+.0f}'}",
-                                                self.oi_line]))
+                    new = [x for x in (3, 5, 10) if mult >= x and x not in ss.setdefault("xs", [])]
+                    ss["xs"] += new
+                    for x in new[-1:]:                       # one push, not one per step
+                        if ss["at"] != hm:                   # the BLAST push of this minute already says it
+                            events.append((f"💥 {name} {run_k:g} {t} now {mult:.1f}× ({x}×+)",
+                                           [f"{name} {run_k:g} {t} ₹{run_low:g} → ₹{run_p:g} ({mult:.1f}×) · "
+                                            f"index {spot:,.1f} · trap {trap:g} {'crossed' if crossed else f'{dist:+.0f}'}",
+                                            self.oi_line]))
                 if ss["stage"] in ("hunt", "blast") and run_k is not None:
-                    pkv = peak.get(f"{t}|{run_k:g}", run_p)
+                    pkv = ss.get("peak", run_p)
                     if dist > 0 and run_p <= run_low + (pkv - run_low) / 2:
                         events.append((f"❎ {name} {t} trap hunt FAILED",
                                        [f"index {spot:,.1f} back {'below' if t == 'CE' else 'above'} the "
@@ -520,9 +545,9 @@ def main() -> None:
         k, _, v = kv.partition("=")
         e[k] = v
     if a.test_push:
-        push(e.get("GB_TOPIC") or e.get("OITR_TOPIC") or "oi-change-alert-index",
-             "🪤 Gamma trap bot test", "notifications work")
-        print("sent")
+        ok = push(e.get("GB_TOPIC") or e.get("OITR_TOPIC") or "oi-change-alert-index",
+                  "🪤 Gamma trap bot test", "notifications work")
+        print("sent" if ok else "not sent")
     elif a.replay:
         replay(e, a.replay, a.name)
     else:
