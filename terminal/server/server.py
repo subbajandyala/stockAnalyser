@@ -496,6 +496,71 @@ def squeeze(b: list, i: int, tf: int, mins: int = 150) -> dict | None:
     return None
 
 
+KIND = {(-1, 1): "symmetrical triangle", (0, 1): "ascending triangle", (-1, 0): "descending triangle", (0, 0): "range",
+        (1, 1): "rising", (-1, -1): "falling"}
+BIG = ("ascending triangle", "rising channel")               # the ones that held up in the one-year test
+
+
+def big_shape(b: list, s: int, i: int) -> dict | None:
+    """The outer lines of candles s … i−1 and the shape they form (3 touches each)."""
+    n, hs, ls = i - s, [x["high"] for x in b[s:i]], [x["low"] for x in b[s:i]]
+    size = max(hs) - min(ls)
+
+    def edge(v, g):                                          # the longest side of the outer edge
+        pts: list = []
+        for j, x in enumerate(v):
+            while len(pts) > 1 and (pts[-1][1] - pts[-2][1]) * (j - pts[-1][0]) * g <= (x - pts[-1][1]) * (pts[-1][0] - pts[-2][0]) * g:
+                pts.pop()
+            pts.append((j, x))
+        return max(zip(pts, pts[1:]), key=lambda z: z[1][0] - z[0][0])
+
+    if size <= 0:
+        return None
+    (a, a2), (c, c2) = edge(hs, 1), edge(ls, -1)
+    mu, ml = (a2[1] - a[1]) / (a2[0] - a[0]), (c2[1] - c[1]) / (c2[0] - c[0])
+    up, lo = (lambda j: a[1] + mu * (j - s - a[0])), (lambda j: c[1] + ml * (j - s - c[0]))         # noqa: E731
+    lean = lambda m: 0 if abs(m * n) < 0.15 * size else 1 if m > 0 else -1                          # noqa: E731
+    kind, w0, w1 = KIND.get((lean(mu), lean(ml))), up(s) - lo(s), up(i) - lo(i)
+    if not kind or min(a2[0] - a[0], c2[0] - c[0]) < 0.35 * n or w1 <= 0.08 * size:
+        return None
+    if sum(abs(up(s + j) - v) <= 0.08 * size for j, v in enumerate(hs)) < 3 or \
+            sum(abs(lo(s + j) - v) <= 0.08 * size for j, v in enumerate(ls)) < 3:
+        return None
+    if "triangle" in kind and w1 > 0.75 * w0:
+        return None
+    if kind in ("rising", "falling"):
+        if w1 >= 1.3 * w0:
+            return None
+        kind += " wedge" if w1 < 0.7 * w0 else " channel"
+    return {"kind": kind, "up": up, "lo": lo, "size": size, "h": s + a[0], "l": s + c[0]}
+
+
+def big_break(b: list, i: int, tf: int) -> dict | None:
+    """Candle i closes outside a big ascending triangle or rising channel of today (1 to 4 hours long)."""
+    d0, day, c, pc = i, b[i]["t"] // 86400, b[i]["close"], b[i - 1]["close"]
+    while d0 > 0 and b[d0 - 1]["t"] // 86400 == day:
+        d0 -= 1
+    for mins in (240, 180, 150, 120, 90, 60):
+        n = -(-mins // tf)
+        if n < 8 or i - n < d0:
+            continue
+        x = big_shape(b, i - n, i)
+        if not x or x["size"] < 0.0015 * c:
+            continue
+        up, lo, tol = x["up"], x["lo"], 0.05 * x["size"]
+        st = "up" if c > up(i) + tol and pc <= up(i - 1) + tol else "down" if c < lo(i) - tol and pc >= lo(i - 1) - tol else ""
+        if st:                                               # the longest shape that breaks decides
+            return None if x["kind"] not in BIG else {"name": x["kind"], "state": st, "up": (x["h"], up(x["h"]), up(i)), "lo": (x["l"], lo(x["l"]), lo(i))}
+    return None
+
+
+ARROW = {"up": "breakout ↑", "down": "breakdown ↓"}
+
+
+def two_lines(b: list, i: int, x: dict) -> list:
+    return [[b[j]["t"], round(v, 2), b[i]["t"], round(e, 2)] for j, v, e in (x["up"], x["lo"]) if j < i]
+
+
 def marks(rows: list, tf: int, upto: int, e: dict, cache: dict) -> list:
     """Patterns on the closed tf-minute candles of the last two days. rows = [[epoch, o, h, l, c]], upto = epoch now."""
     P, by = pattern_rules(), {}
@@ -507,7 +572,7 @@ def marks(rows: list, tf: int, upto: int, e: dict, cache: dict) -> list:
     b = [by[k] for k in sorted(by) if k + tf * 60 <= upto]
     days = sorted({x["t"] // 86400 for x in b})[-2:]
     lo_m, hi_m = float(e.get("OITR_CANDLE_MIN") or 1.2), float(e.get("OITR_CANDLE_MAX") or 2)
-    out, seen, last_turn, broke = [], set(), {}, 0
+    out, seen, last_turn, broke, big = [], set(), {}, 0, {}
     for i in range(6, len(b)):
         if b[i]["t"] // 86400 not in days:
             continue
@@ -525,8 +590,8 @@ def marks(rows: list, tf: int, upto: int, e: dict, cache: dict) -> list:
                 bars = [(dt.datetime.fromtimestamp(r[0], dt.timezone.utc).replace(tzinfo=None), *r[1:5]) for r in rows
                         if r[0] < b[i]["t"] + 180]
                 bot = bot_rules()["candle3"](bars, d.date(), d.hour * 60 + d.minute + 2)
-            cache[key] = (found, bot, squeeze(b, i, tf))
-        found, bot, sq = cache[key]
+            cache[key] = (found, bot, squeeze(b, i, tf), big_break(b, i, tf) if tf in (10, 15) else None)
+        found, bot, sq, bb = cache[key]
         m = {"t": b[i]["t"], "names": [], "side": "neutral", "bot": False, "note": "", "lines": []}
         for n, s, d, ch in found:
             if n in ("V-bottom", "Spike top"):                       # one mark per turn
@@ -548,13 +613,18 @@ def marks(rows: list, tf: int, upto: int, e: dict, cache: dict) -> list:
             m["side"] = "bull" if bot["side"] == "CE" else "bear"
             m["size"] = round(bot["mult"], 1)
         if sq and b[sq["start"]]["t"] > broke and (sq["state"] != "forming" or i == len(b) - 1):
-            (h1, vh, up), (l1, vl, low), st = sq["up"], sq["lo"], sq["state"]
-            m["sq"] = [[b[h1]["t"], round(vh, 2), b[i]["t"], round(up, 2)], [b[l1]["t"], round(vl, 2), b[i]["t"], round(low, 2)]]
+            (_, vh, up), (_, vl, low), st = sq["up"], sq["lo"], sq["state"]
+            m["sq"] = two_lines(b, i, sq)
             m["state"] = st
             m["names"].insert(0, {"up": "Squeeze breakout ↑", "down": "Squeeze breakdown ↓"}.get(st, "Squeeze forming"))
             m["note"] = f"range squeezed from {vh - vl:,.0f} to {up - low:,.0f} points · lines at {up:,.1f} and {low:,.1f}"
             if st != "forming":
                 broke, m["side"] = b[i]["t"], "bull" if st == "up" else "bear"      # one mark per triangle
+        if bb and b[i]["t"] - big.get((bb["name"], bb["state"]), 0) >= 3600:
+            big[bb["name"], bb["state"]] = b[i]["t"]
+            m["names"].insert(0, f"Big {bb['name']} {ARROW[bb['state']]}")
+            m["sq"], m["side"] = m.get("sq", []) + two_lines(b, i, bb), "bull" if bb["state"] == "up" else "bear"
+            m["note"] = m["note"] or f"lines at {bb['up'][2]:,.1f} and {bb['lo'][2]:,.1f}"
         if m["names"]:
             out.append(m)
     return out
@@ -663,6 +733,7 @@ def topics() -> dict:
 
 
 LABELS = (  # first match wins; tested on the push title
+    ("PATTERN", r"📐"),
     ("INFO", r"report|scorecard|\btest\b|update"),
     ("NOT BOUGHT", r"not bought|not placed|no buy|not filled"),
     ("WAIT", r"\bhunt\b|\btrap\b|says no|skipped|no trade|no chase|expired|cancelled|armed|^top:"),
@@ -691,6 +762,7 @@ def push_item(m: dict, names: dict) -> dict:
     for rx, n in ((r"\bhunt\b|\btrap\b|\bblast\b", "Gamma bot"), (r"^chart|chart bot", "Chart bot"), (r"^cpr", "CPR + ADX")):
         if re.search(rx, title, re.I):
             bot = n
+    bot = "Patterns" if "📐" in t else bot
     lb, prio = label(t), int(m.get("priority") or 3)
     sev = 0 if prio <= 2 or time.time() - m["time"] > 180 else 2 if lb["group"] in ("buy", "sell", "check") else 1
     return {"id": m["id"], "ts": m["time"], "sev": sev, "title": title[:200], "text": text[:3000], "bot": bot, "src": "ntfy", **lb}

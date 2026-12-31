@@ -12,3 +12,9 @@ A Windows app that shows the droplet's live prices, positions, OI and bots, and 
 
 ## Tests
 `python terminal/server/test_server.py`, and `npm test` in `app/`.
+
+## Pattern alerts
+
+`server/pattern_alerts.py` runs from cron every 5 minutes in market hours. It sends a phone message (to `PATTERN_ALERT_TOPIC`, else `NTFY_TOPIC`)
+for the chart patterns that held up in a one-year test: the squeeze, double bottom, big rising channel and big ascending triangle.
+It places no orders. `--replay` prints what it would have sent on the last four days, `--test` sends one test message.
