@@ -33,6 +33,12 @@ if (require.main === module) (async () => {
   const len = n.length, b0 = n[len - 1][2]; now += 120000; F.st.oi = 1; await until(() => got.oi.rows.NIFTY.length > len, 'a live minute'); now += 60000; F.st.oi = 2; await until(() => got.oi.rows.NIFTY.length > len + 1, 'a second live minute');
   const r = got.oi.rows.NIFTY, last = r[r.length - 1], prev = r[r.length - 2]; assert.equal(last[2] - prev[2], 100 * 22, 'calls written at a flat price are bearish'); assert.ok(last[2] > b0);
   feed.ask('NIFTY'); await until(() => got.candles && got.candles.sym === 'NIFTY', 'candles'); assert.ok(got.candles.rows.length > 300);
+  { const { Watcher } = require('../view/alerts'), o = [], W = new Watcher((a) => o.push(a)), row = (i, ce, pe) => [`10:${10 + i}`, 25000, ce, pe, 1, 1, 0, 50000, 50000, 25000, 'x'], P = (t, names, side) => ({ t, names, side, note: '', lines: [] });
+    W.patterns('NIFTY', [P(1000, ['Hammer'], 'bull'), P(1300, ['Doji'], 'neutral'), P(100, ['Hammer'], 'bull')], 1310); W.patterns('NIFTY', [P(1000, ['Hammer'], 'bull')], 1330); assert.deepEqual(o.map((a) => a.title), ['NIFTY: Hammer at 00:16'], 'once, fresh and not a doji');
+    o.length = 0; const rows = []; for (let i = 0; i < 24; i++) { rows.push(row(i, i < 12 ? 0 : (i - 11) * 900, i < 12 ? i * 900 : 9900)); W.oi('NIFTY', rows, i * 60); } assert.deepEqual(o.map((a) => a.title), ['NIFTY: OI turned bearish'], 'only the turn');
+    o.length = 0; W.level('NIFTY', 25105, [[25100, 'PE wall'], [25110, 'S1'], [25140, 'BC']], 0); W.level('NIFTY', 25104, [[25100, 'PE wall']], 60); assert.deepEqual(o.map((a) => a.title), ['NIFTY is at put wall 25,100']); }
+  { const { lean } = require('../view/alerts'); assert.equal(lean([]), ''); }
+  assert.ok(feed.log.every((a) => !/\b(buy|sell)\b/i.test(a.title + a.text)));
   F.st.reject = true; await until(() => got.conn.c === 'login', 'asks for a new login'); assert.equal(feed.on, false);
   assert.deepEqual([...new Set(F.seen.map((x) => x.split('/').slice(0, 2).join('/')))].sort(), ['GET /instruments', 'GET /quote', 'POST /session']);
   console.log('engine checks passed,', F.seen.length, 'requests'); F.srv.close(); process.exit(0);

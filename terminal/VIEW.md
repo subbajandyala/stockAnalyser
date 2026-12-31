@@ -19,6 +19,9 @@ Click **Log in to Kite** once. Zerodha ends each login overnight.
 
 The first load takes about a minute, because the app reads the whole morning's OI for each option.
 
+## Alerts
+While the app is open in market hours it tells you about a 5-minute pattern, a turn in the 3-minute OI, or the price reaching a wall or main level. Your own computer works them out. They say what happened, not what to do.
+
 ## Good to know
 - Never share your API secret. It is kept on your computer, locked by Windows.
 - If another program uses the same Kite key, a new login here can end its session, and both share Kite's request limits.

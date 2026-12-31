@@ -1,20 +1,25 @@
 // Prices, OI and patterns for the view-only app, straight from Kite with the user's own key. Nothing is sent anywhere else.
 'use strict';
-const fs = require('fs'), path = require('path'), O = require('./oi'), { marks } = require('./patterns');
+const fs = require('fs'), path = require('path'), O = require('./oi'), { marks } = require('./patterns'), { Watcher } = require('./alerts');
 const INDEX = { NIFTY: ['NSE:NIFTY 50', 256265, 'NFO'], SENSEX: ['BSE:SENSEX', 265, 'BFO'], BANKNIFTY: ['NSE:NIFTY BANK', 260105], VIX: ['NSE:INDIA VIX', 264969] };
 const EACH = 5, IST = 19800000, sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const iso = (ms) => new Date(ms + IST).toISOString();                              // IST clock written as if it were UTC
 const epoch = (s) => Date.parse(s.slice(0, 19) + 'Z') / 1000;
 
 class Feed {
-  constructor(kite, dir, emit, clock = Date.now) { Object.assign(this, { kite, dir, clock, gen: 0, on: false, hist: {}, ix: {}, lv: {}, px: {} }); this.emit = emit; }
+  constructor(kite, dir, emit, clock = Date.now) { Object.assign(this, { kite, dir, clock, gen: 0, on: false, hist: {}, ix: {}, lv: {}, px: {} }); this.emit = emit; this.watch = new Watcher((a) => this.note(a)); this.log = this.saved(); }
+  saved() { try { return JSON.parse(fs.readFileSync(path.join(this.dir, 'alerts.json'), 'utf8')).slice(-200); } catch { return []; } }
+  note(a) {
+    const t = this.now(), x = { id: t.sec + '-' + this.log.length + a.title.length, ts: Math.floor(this.clock() / 1000), day: t.day, time: t.hm, label: a.side ? a.side === 'bull' ? 'BULLISH' : 'BEARISH' : 'LEVEL', group: a.side ? a.side === 'bull' ? 'buy' : 'sell' : 'wait', ...a, side: '' };
+    this.log = [...this.log, x].slice(-200); try { fs.mkdirSync(this.dir, { recursive: true }); fs.writeFileSync(path.join(this.dir, 'alerts.json'), JSON.stringify(this.log)); } catch { /* shown, not kept */ } this.emit('alert', x);
+  }
   now() { const s = iso(this.clock()); return { day: s.slice(0, 10), hm: s.slice(11, 16), full: s, sec: Date.parse(s) / 1000 }; }
   get open() { const { hm, day } = this.now(), w = new Date(day + 'T00:00Z').getUTCDay(); return w > 0 && w < 6 && hm >= '09:15' && hm < '15:30'; }
   stop() { this.gen++; this.on = false; }
   async start() {
     this.stop(); const g = this.gen, alive = () => g === this.gen; this.on = true; Object.assign(this, { hist: {}, ix: {}, lv: {}, px: {}, traded: null });
     const fail = (e) => { if (!alive()) return; if (e.login) { this.stop(); this.emit('conn', { c: 'login', text: 'Log in to Kite for today' }); } else this.emit('conn', { c: 'bad', text: 'Kite: ' + String(e.message).slice(0, 90) }); };
-    this.emit('conn', { c: 'wait', text: 'Connecting' });
+    this.emit('hello', { alerts: this.log }); this.emit('conn', { c: 'wait', text: 'Connecting' });
     const loop = async (first, every, f) => { await sleep(first); while (alive()) { let wait = every(); try { await f(alive); } catch (e) { fail(e); wait = Math.max(wait, 5000); } if (alive()) await sleep(wait); } };
     loop(0, () => this.open ? 2000 : 30000, (a) => this.quotes(a));
     loop(300, () => this.open ? 5000 : 60000, (a) => this.charts(a));
@@ -34,7 +39,7 @@ class Feed {
       for (const l of x.legs) { const d = q[l.key]; if (d) this.add(per, l, d.oi / l.lot, d.last_price); }
       if (!per.size) continue; x.per = per;
       if (!this.open || t.hm < '09:16' || (x.rows.length && x.rows[x.rows.length - 1][0] >= t.hm)) continue;
-      O.classify(per, x.ref, x.acc); x.rows.push(this.row(x, t.hm, this.px[n].ltp, per)); new_ = true;
+      O.classify(per, x.ref, x.acc); x.rows.push(this.row(x, t.hm, this.px[n].ltp, per)); new_ = true; this.watch.oi(n, x.rows, t.sec);
     }
     if (new_) this.sendOi();
   }
@@ -51,7 +56,8 @@ class Feed {
       d.day = x.day; d.rows[n] = x.rows; d.bias[n] = O.bias(r[2], r[3]); if (w) d.walls[n] = w;
       d.levels[n] = O.ladder([...((this.lv[n] || {}).list || []), ...(w ? [[w[0], 'CE wall'], [w[1], 'PE wall']] : [])], spot);
     }
-    if (!d.day) return; d.today = d.day === this.now().day; this.emit('oi', d);
+    if (!d.day) return; if (this.open && d.day === this.now().day) for (const n in d.levels) this.watch.level(n, (this.px[n] || {}).ltp || 0, d.levels[n], this.now().sec);
+    d.today = d.day === this.now().day; this.emit('oi', d);
   }
 
   // —— charts ——
@@ -67,7 +73,7 @@ class Feed {
     const t = this.now(), min = t.full.slice(0, 16); if (min === this.traded || (this.open && t.full.slice(17, 19) < '06')) return;
     const out = {};
     for (const n of ['NIFTY', 'SENSEX', 'BANKNIFTY']) { const rows = await this.candles(n, this.open ? 30000 : 600000); if (!alive()) return; out[n] = Object.fromEntries([1, 3, 5, 15].map((tf) => [tf, marks(rows, tf, t.sec)])); }
-    this.traded = min; this.emit('marks', out);
+    this.traded = min; this.emit('marks', out); if (this.open) for (const n of ['NIFTY', 'SENSEX']) this.watch.patterns(n, out[n][5], t.sec);
   }
 
   // —— options ——

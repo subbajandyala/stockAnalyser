@@ -36,6 +36,6 @@ exports.setup = ({ app, BrowserWindow, ipcMain, safeStorage, session, testDir, w
   ipcMain.on('view:stop', () => feed.stop()); ipcMain.on('view:ask', (_, s) => feed.ask(s));
   return {
     settings: () => { const c = read(); return { key: c.key, hasSecret: !!c.secret, sound: c.sound }; },            // the secret and the token never go to the page
-    save: (n) => { const c = read(), key = String(n.key || '').trim(), secret = String(n.secret || '').trim() || (key === c.key ? c.secret : ''); write({ key, secret, sound: n.sound, token: key === c.key && secret === c.secret ? c.token : '' }); }
+    save: (n) => { const c = read(); if (!('key' in n)) { write({ ...c, sound: n.sound }); return; } const key = String(n.key || '').trim(), secret = String(n.secret || '').trim() || (key === c.key ? c.secret : ''); write({ key, secret, sound: 'sound' in n ? n.sound : c.sound, token: key === c.key && secret === c.secret ? c.token : '' }); }
   };
 };

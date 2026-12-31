@@ -80,5 +80,4 @@ input[type=text],input[type=password]{font:14px var(--num);background:#0b0e12;co
 .sigrow{min-height:400px;flex:1 0 400px}
 
 /* View edition: nothing about an account, no buttons */
-.view #stop, .view #attn, .view #sidetab, .view .side .grow { display: none; }
-.view .side #oidir { flex: 1; }
+.view #stop, .view #attn, .view #sidetab { display: none; }

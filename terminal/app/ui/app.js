@@ -14,7 +14,7 @@ let link = null, retry = null, retryMs = 1000, askedStop = false;
 // ── navigation ──
 const PAGES = [['desk', 'Live desk'], ['sig', 'OI + Chart'], ['al', 'Alerts'], ['pos', 'Positions'], ['oi', 'OI live'], ['bots', 'Bots'], ['set', 'Settings']];
 // View edition (S.cfg.view): the same screens without positions, bots, alerts or buttons; data comes from the user's own Kite key.
-const VIEW = ['desk', 'sig', 'oi', 'set'], TITLE = () => S.cfg.view ? 'MarketPulse View' : 'MarketPulse Terminal';
+const VIEW = ['desk', 'sig', 'al', 'oi', 'set'], TITLE = () => S.cfg.view ? 'MarketPulse View' : 'MarketPulse Terminal';
 const unread = () => S.demo && !S.alerts.length ? 0 : S.alerts.filter((a) => (a.ts || 0) > S.seen).length;
 function visit() { S.newFrom = S.newFrom || S.seen; S.seen = Math.max(S.seen, ...S.alerts.map((a) => a.ts || 0)); if (!S.demo) localStorage.seen = S.seen; }
 function go(p) { if (p === 'al' && S.page !== 'al') { S.newFrom = 0; visit(); }
@@ -48,6 +48,7 @@ function connect() {
     setConn('bad', 'No connection, trying again'); banner(); retry = setTimeout(connect, retryMs); retryMs = Math.min(retryMs * 2, 15000);
   };
 }
+const VIEWDEMO = [['10:20', 'BEARISH', 'sell', 'Pattern', 'NIFTY: Bearish engulfing at 10:15', '5-minute candle, bearish'], ['10:52', 'LEVEL', 'wait', 'Level', 'SENSEX is at call wall 82,500', 'Price 82,478. It can turn here or break through'], ['11:12', 'BULLISH', 'buy', 'OI', 'SENSEX: OI turned bullish', 'Last 3 minutes, SENSEX at 82,130']].map(([time, label, group, bot, title, text], i) => ({ id: 'v' + i, ts: i + 1, day: '2026-01-15', time, label, group, bot, title, text, sev: 1 }));
 function connectView() {
   link = { send: (m) => { if (m.op === 'candles') desk.ask(m.sym); return true; }, close: () => desk.stop() };
   Object.assign(S, { candles: {}, marks: {}, oi: null, tick: null, err: {}, plan: null }); sgFit = ''; setConn('wait', 'Connecting'); desk.start(); render(); setPage();
@@ -63,10 +64,10 @@ function demo() { disconnect(); Object.assign(S, { demo: true, alerts: [], candl
 
 // ── messages ──
 function on(t, d) {
-  if (S.cfg.view && ['alert', 'feed', 'plan', 'pos', 'pos_err', 'bots', 'did'].includes(t)) return;                 // the demo sends these too
+  if (S.cfg.view && [...(S.demo ? ['alert'] : []), 'feed', 'plan', 'pos', 'pos_err', 'bots', 'did'].includes(t)) return;                 // the demo sends these too
   if (t === 'conn') viewConn(d);
   else if (t === 'load') { S.load = d.done < d.of ? `Loading today's ${d.sym} OI, ${Math.round(d.done / d.of * 100)}%` : ''; if (S.page === 'desk') dirPanel(); if (S.page === 'oi') oiPage(); }
-  else if (t === 'hello') { S.alerts = d.alerts || []; S.err = {}; askCandles(); renderAlerts(); if (S.page === 'al') { visit(); alertsPage(); } nav(); }
+  else if (t === 'hello') { S.alerts = S.cfg.view && S.demo ? VIEWDEMO : d.alerts || []; S.err = {}; askCandles(); renderAlerts(); if (S.page === 'al') { visit(); alertsPage(); } nav(); }
   else if (t === 'tick') { S.tick = d; header(); liveBar(); if (S.page === 'desk') dirPanel(); }
   else if (t === 'marks') { S.marks = d; if (S.cfg.view) for (const x of Object.values(d)) for (const l of Object.values(x)) l.forEach((m) => { m.bot = false; }); if (S.page === 'desk') drawChart(false); if (S.page === 'sig') sigPage(); }
   else if (t === 'plan') { S.plan = d; if (S.page === 'sig') cards(); }
@@ -111,7 +112,7 @@ function renderAlerts() {
 
 function alertsPage() {
   const n = { all: 0, buy: 0, sell: 0, wait: 0, check: 0 }; for (const a of S.alerts) { n.all++; if (a.group in n) n[a.group]++; }
-  seg($('alf'), [['all', 'All'], ['buy', 'Buy'], ['sell', 'Sell'], ['wait', 'Wait'], ['check', 'Check']].map(([k, t]) => [k, `${t} ${n[k]}`]), S.alf, (v) => { S.alf = v; alertsPage(); });
+  seg($('alf'), (S.cfg.view ? [['all', 'All'], ['buy', 'Bullish'], ['sell', 'Bearish'], ['wait', 'Levels']] : [['all', 'All'], ['buy', 'Buy'], ['sell', 'Sell'], ['wait', 'Wait'], ['check', 'Check']]).map(([k, t]) => [k, `${t} ${n[k]}`]), S.alf, (v) => { S.alf = v; alertsPage(); });
   const box = $('allist'), y = box.scrollTop, out = [], today = S.tick ? S.tick.min.slice(0, 10) : ''; let day;
   for (const a of S.alerts.slice().reverse()) {
     if (S.alf !== 'all' && a.group !== S.alf) continue;
@@ -119,7 +120,7 @@ function alertsPage() {
     const r = el('div', 'al' + ((a.ts || 0) > S.newFrom ? ' new' : '') + (S.open.has(a.id) ? ' open' : ''), el('time', '', a.time), el('span', 'tag ' + (a.group || ''), (a.label || 'INFO') + (a.side && ['BUY', 'SELL', 'BLAST'].includes(a.label) ? ' ' + a.side : '')), el('div', '', el('b', '', a.title), el('p', '', a.text)), el('span', 'bot', a.bot || ''));
     r.onclick = () => { if (String(getSelection())) return; r.classList.toggle('open') ? S.open.add(a.id) : S.open.delete(a.id); }; out.push(r);
   }
-  fill(box, ...(out.length ? out : [el('div', 'empty', S.alerts.length ? 'None of this kind.' : 'No alerts yet. New ones appear here as soon as a bot sends them.')])); box.scrollTop = y;
+  fill(box, ...(out.length ? out : [el('div', 'empty', S.alerts.length ? 'None of this kind.' : S.cfg.view ? 'No alerts yet. They appear here while the app is open in market hours.' : 'No alerts yet. New ones appear here as soon as a bot sends them.')])); box.scrollTop = y;
 }
 
 // ── header ──
@@ -349,13 +350,13 @@ function askResume() { dialog('Allow new buys again?', ['The OI bot will place r
 // ── settings ──
 function viewSet(p) {
   const key = el('input'), sec = el('input'), f = el('form'), save = el('button', '', 'Save'), log = el('button', 'main', 'Log in to Kite'), dm = el('button', '', 'Try the demo'), snd = el('input'), auto = el('input'); key.type = 'text'; sec.type = 'password'; key.id = 'key'; sec.id = 'secret'; log.id = 'login'; dm.id = 'demo'; log.type = dm.type = 'button'; snd.type = auto.type = 'checkbox'; key.spellcheck = false;
-  key.value = S.cfg.key || ''; sec.placeholder = S.cfg.hasSecret ? 'Saved' : ''; auto.checked = !!S.cfg.autostart; auto.onchange = () => desk.autostart(auto.checked);
+  key.value = S.cfg.key || ''; sec.placeholder = S.cfg.hasSecret ? 'Saved' : ''; snd.checked = S.cfg.sound !== false; snd.onchange = () => { S.cfg.sound = snd.checked; desk.setCfg({ sound: snd.checked }).catch(() => {}); }; auto.checked = !!S.cfg.autostart; auto.onchange = () => desk.autostart(auto.checked);
   const store = async () => { try { await desk.setCfg({ key: key.value, secret: sec.value }); S.cfg = await desk.getCfg(); sec.value = ''; sec.placeholder = S.cfg.hasSecret ? 'Saved' : ''; if (!S.cfg.key || !S.cfg.hasSecret) { tell('Not complete', 'Enter both the API key and the API secret.'); return false; } return true; } catch (x) { tell('Not saved', String(x.message || x)); return false; } };
   f.onsubmit = async (e) => { e.preventDefault(); if (await store()) connect(); };
   log.onclick = async () => { if (await store()) { S.demo = false; desk.login().catch((x) => tell('Kite login did not open', String(x.message || x))); } }; dm.onclick = demo;
   f.append(el('label', '', el('span', '', 'Kite API key'), key), el('label', '', el('span', '', 'Kite API secret'), sec), el('div', 'bar', log, save, dm));
   fill(p, el('h1', '', 'Settings'), el('div', 'panel', el('h2', '', 'Your Kite connection'), f, el('p', 'mut', 'You need your own Kite Connect app with the paid data plan. Its key and secret are on developers.kite.trade. Log in once every morning: Zerodha ends each login overnight.'), el('p', 'mut', 'This app can only read prices, charts and OI. It cannot place, change or cancel an order. Your key is stored on this computer and is sent only to Zerodha.')),
-    el('div', 'panel', el('h2', '', 'This computer'), el('label', 'chk', auto, el('div', '', 'Start with Windows')), el('p', 'mut', 'Closing the window keeps the app running next to the clock. Right-click its icon there to quit.')), el('div', 'mut', 'Version ' + (S.cfg.version || '')));
+    el('div', 'panel', el('h2', '', 'This computer'), el('label', 'chk', snd, el('div', '', 'Play a sound for alerts')), el('label', 'chk', auto, el('div', '', 'Start with Windows')), el('p', 'mut', 'Closing the window keeps the app running next to the clock, so alerts still arrive. Right-click its icon there to quit.')), el('div', 'mut', 'Version ' + (S.cfg.version || '')));
 }
 function setPage() {
   const p = $('p-set'); if (p.childElementCount) return; if (S.cfg.view) return viewSet(p);
