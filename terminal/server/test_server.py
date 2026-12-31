@@ -206,6 +206,8 @@ class Plan(unittest.TestCase):
         self.assertIn("Waiting for a strong", self.go((25000, 25005, 24995, 25000), 9000, 500)["head"])
         sig = {"sym": "NIFTY", "kind": "signal", "side": "CE", "time": "10:00", "status": "order ✓ BUY 1 lot"}
         no = dict(sig, time="10:04", status="no order — funds ₹1 < 1 lot")
+        old = dict(no, time="09:55")
+        self.assertIn("signalled a call (CE) at 09:55. It waits 15", self.go(self.BULL, 9000, 500, feed=[old])["text"])
         skip = dict(sig, kind="skip", time="10:05", text="SENSEX trade running")
         self.assertIn("did not buy: no order — funds", self.go(self.BULL, 9000, 500, feed=[no])["text"])
         self.assertIn("skipped it at 10:05: SENSEX trade", self.go(self.BULL, 9000, 500, feed=[skip])["text"])

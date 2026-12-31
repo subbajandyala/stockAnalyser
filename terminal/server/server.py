@@ -501,9 +501,9 @@ def plan(sym: str, now: dt.datetime, bars: list, rows: list, walls: list | None,
     elif 0 <= since(skip) <= 1:
         st, head = side, f"{word[side].capitalize()}: candle and OI agree"
         text = f"The bot skipped it at {skip['time']}: {skip['text']}."
-    elif bought and 0 <= ago < num("OITR_CANDLE_COOLDOWN", 15):
+    elif 0 <= ago < num("OITR_CANDLE_COOLDOWN", 15):
         st, head = side, f"{word[side].capitalize()}: candle and OI agree"
-        text = f"The bot bought a {opt[side]} at {last['time']}. It waits {num('OITR_CANDLE_COOLDOWN', 15):.0f} minutes between signals."
+        text = f"The bot {'bought' if bought else 'signalled'} a {opt[side]} at {last['time']}. It waits {num('OITR_CANDLE_COOLDOWN', 15):.0f} minutes between signals."
     else:
         st, head, text = side, f"{word[side].capitalize()}: candle and OI agree", f"This is the setup for a {opt[side]} buy."
     return {"state": st, "head": head, "text": text, "steps": [s1, s2, s3], "from": frm, "until": until}
