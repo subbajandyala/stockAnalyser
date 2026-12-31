@@ -8,11 +8,11 @@ const sgn = (v, f) => (v > 0 ? '+' : v < 0 ? '−' : '') + f(Math.abs(v));
 const lakh = (v) => sgn(v / 1e5, (a) => a.toFixed(2)) + ' L';
 const tone = (v) => v > 0 ? 'up' : v < 0 ? 'dn' : 'mut';
 
-const S = { page: 'desk', sym: 'SENSEX', tf: 5, oisym: 'SENSEX', cfg: {}, tick: null, oi: null, feed: [], pos: null, bots: [], alerts: [], candles: {}, err: {}, conn: 'off', demo: false };
+const S = { page: 'desk', sym: 'SENSEX', tf: 5, oisym: 'SENSEX', sigsym: 'SENSEX', plan: null, cfg: {}, tick: null, oi: null, feed: [], pos: null, bots: [], alerts: [], candles: {}, err: {}, conn: 'off', demo: false };
 let link = null, retry = null, retryMs = 1000, askedStop = false;
 
 // ── navigation ──
-const PAGES = [['desk', 'Live desk'], ['pos', 'Positions'], ['oi', 'OI live'], ['bots', 'Bots'], ['set', 'Settings']];
+const PAGES = [['desk', 'Live desk'], ['sig', 'OI + Chart'], ['pos', 'Positions'], ['oi', 'OI live'], ['bots', 'Bots'], ['set', 'Settings']];
 function go(p) { S.page = p; document.querySelectorAll('.page').forEach((x) => x.classList.toggle('on', x.id === 'p-' + p)); nav(); render(); }
 function nav() {
   const n = S.pos ? S.pos.rows.filter((r) => r.warn.some((w) => w[1] >= 3)).length : 0;
@@ -41,19 +41,20 @@ function connect() {
     setConn('bad', 'No connection, trying again'); banner(); retry = setTimeout(connect, retryMs); retryMs = Math.min(retryMs * 2, 15000);
   };
 }
-function demo() { disconnect(); Object.assign(S, { demo: true, alerts: [], candles: {}, err: {} }); setConn('demo', 'Demo, made-up numbers'); link = { send: () => {}, close: () => {} }; const l = startDemo(on); link = l; askCandles(); go('desk'); }
+function demo() { disconnect(); Object.assign(S, { demo: true, alerts: [], candles: {}, err: {}, plan: null }); setConn('demo', 'Demo, made-up numbers'); link = { send: () => {}, close: () => {} }; const l = startDemo(on); link = l; askCandles(); go('desk'); }
 
 // ── messages ──
 function on(t, d) {
   if (t === 'hello') { S.alerts = d.alerts || []; S.err = {}; askCandles(); renderAlerts(); }
   else if (t === 'tick') { S.tick = d; header(); liveBar(); if (S.page === 'desk') dirPanel(); }
-  else if (t === 'oi') { S.oi = d; if (S.page === 'oi') oiPage(); if (S.page === 'desk') { dirPanel(); levelLines(); } }
-  else if (t === 'feed') { S.feed = d; if (S.page === 'bots') botsPage(); }
-  else if (t === 'pos') { S.pos = d; delete S.err.pos; nav(); if (S.page === 'pos') posPage(); if (S.page === 'desk') attn(); banner(); }
+  else if (t === 'plan') { S.plan = d; if (S.page === 'sig') cards(); }
+  else if (t === 'oi') { S.oi = d; if (S.page === 'sig') sigPage(); if (S.page === 'oi') oiPage(); if (S.page === 'desk') { dirPanel(); levelLines(); } }
+  else if (t === 'feed') { S.feed = d; if (S.page === 'bots') botsPage(); if (S.page === 'sig') sigPage(); }
+  else if (t === 'pos') { S.pos = d; delete S.err.pos; nav(); if (S.page === 'pos') posPage(); if (S.page === 'sig') cards(); if (S.page === 'desk') attn(); banner(); }
   else if (t === 'pos_err') { S.err.pos = d; banner(); }
   else if (t === 'kite_err') { S.err.kite = d; banner(); }
   else if (t === 'bots') { S.bots = d; if (S.page === 'bots') botsPage(); stopBtn(); }
-  else if (t === 'candles') { S.candles[d.sym] = d.rows; if (S.page === 'desk' && d.sym === S.sym) drawChart(true); }
+  else if (t === 'candles') { S.candles[d.sym] = d.rows; if (S.page === 'sig' && d.sym === S.sigsym) sigPage(); if (S.page === 'desk' && d.sym === S.sym) drawChart(true); }
   else if (t === 'alert') { S.alerts.push(d); S.alerts = S.alerts.slice(-200); renderAlerts(); ring(d); }
   else if (t === 'did') { askedStop = false; tell('Done', ...d); }
   else if (t === 'op_err') { if (d.op === 'candles') { $('chartnote').textContent = 'Chart history not available: ' + d.why; } else { askedStop = false; tell('That did not work', d.why, 'Nothing was confirmed. Check the Bots page.'); } }
@@ -98,7 +99,7 @@ function header() {
 // ── chart ──
 const LC = LightweightCharts, theme = { layout: { background: { color: '#14191f' }, textColor: '#8d98a6', fontFamily: '"Segoe UI",sans-serif' }, grid: { vertLines: { color: '#1b2129' }, horzLines: { color: '#1b2129' } }, rightPriceScale: { borderColor: '#252c35' }, timeScale: { borderColor: '#252c35', timeVisible: true, secondsVisible: false, rightOffset: 4 }, crosshair: { mode: 0 }, autoSize: true };
 let chart, ser, lines = [], lineSig = '', bars = [];
-function askCandles() { if (link) link.send({ op: 'candles', sym: S.sym }); }
+function askCandles() { if (link) for (const sym of new Set(S.page === 'sig' ? [S.sigsym] : [S.sym])) link.send({ op: 'candles', sym }); }
 function agg(rows, tf) { const out = []; for (const [t, o, h, l, c] of rows) { const k = t - t % (tf * 60), b = out[out.length - 1]; if (b && b.time === k) { b.high = Math.max(b.high, h); b.low = Math.min(b.low, l); b.close = c; } else out.push({ time: k, open: o, high: h, low: l, close: c }); } return out; }
 function drawChart(fit) {
   if (!chart) { chart = LC.createChart($('chart'), theme); ser = chart.addCandlestickSeries({ upColor: '#35b57c', downColor: '#e5605a', wickUpColor: '#35b57c', wickDownColor: '#e5605a', borderVisible: false, priceFormat: { type: 'price', precision: 1, minMove: 0.1 } }); }
@@ -107,9 +108,13 @@ function drawChart(fit) {
   lineSig = ''; levelLines(); $('chartnote').textContent = rows ? '' : 'Loading chart';
 }
 function liveBar() {
-  const t = S.tick, rows = S.candles[S.sym], p = t.px[S.sym] && t.px[S.sym].ltp; if (!t.open || !rows || !p) return;
-  const m = Date.parse(t.min + ':00Z') / 1000, last = rows[rows.length - 1];
-  if (last && last[0] === m) { last[2] = Math.max(last[2], p); last[3] = Math.min(last[3], p); last[4] = p; } else if (!last || m > last[0]) rows.push([m, p, p, p, p]);
+  const t = S.tick, m = Date.parse(t.min + ':00Z') / 1000; if (!t.open) return;
+  for (const s in S.candles) {
+    const r = S.candles[s], v = t.px[s] && t.px[s].ltp, last = r[r.length - 1]; if (!v) continue;
+    if (last && last[0] === m) { last[2] = Math.max(last[2], v); last[3] = Math.min(last[3], v); last[4] = v; } else if (!last || m > last[0]) r.push([m, v, v, v, v]);
+  }
+  if (S.page === 'sig' && sgs && S.candles[S.sigsym]) { const b = agg(S.candles[S.sigsym].slice(-6), 3).pop(), k = b && agg(S.candles[S.sigsym].filter((r) => r[0] >= b.time), 3)[0]; if (k) sgs.update(k); }
+  const rows = S.candles[S.sym], p = t.px[S.sym] && t.px[S.sym].ltp; if (!rows || !p) return;
   if (S.page !== 'desk' || !ser) return;
   const b = agg(rows.slice(-S.tf - 1), S.tf).pop(), k = m - m % (S.tf * 60), all = agg(rows.filter((r) => r[0] >= k), S.tf)[0] || b; ser.update(all); levelLines();
 }
@@ -130,7 +135,7 @@ function attn() {
 }
 function delta(rows, win) {
   const a = rows[rows.length - 1]; if (!a) return null; const m = (r) => +r[0].slice(0, 2) * 60 + +r[0].slice(3); let b;
-  for (let i = rows.length - 2; i >= 0; i--) if (m(a) - m(rows[i]) >= win) { b = rows[i]; break; }
+  for (let i = rows.length - 2; i >= 0; i--) if (m(a) - m(rows[i]) >= win && rows[i][9] === a[9] && rows[i][10] === a[10]) { b = rows[i]; break; }
   if (!b || m(a) - m(b) > win + 2) return null;
   const bear = a[2] - b[2], bull = a[3] - b[3], need = (a[7] + a[8]) * 0.005 * win / 15;                   // the OI bot's own rule
   return { bull, bear, say: bull - bear >= need && (bear <= 0 || bull >= 2 * bear) ? 'Bullish' : bear - bull >= need && (bull <= 0 || bear >= 2 * bull) ? 'Bearish' : 'Not clear' };
@@ -143,6 +148,42 @@ function dirPanel() {
   const row = (name, f) => { g.append(el('span', '', name), ...['NIFTY', 'SENSEX'].map((s) => { const v = f(s, o.rows[s] || []); return el('b', sayTone(v), v); })); };
   row('3 min', (s, r) => (delta(r, 3) || { say: '–' }).say); row('15 min', (s, r) => (delta(r, 15) || { say: '–' }).say); row('Day', (s) => cap((o.bias[s] || {}).bias)); row('Walls', (s) => o.walls[s] ? `${num(o.walls[s][1])} – ${num(o.walls[s][0])}` : '–');
   fill(n, el('h2', '', o.today ? 'OI direction' : `OI direction, last market day (${o.day})`), g);
+}
+
+// ── OI + Chart ──
+let sgc, sgs, sgh, sgLines = [], sgFit = '';
+const MARK = { true: ['up', '✓'], false: ['dn', '✕'], null: ['mut', '…'] };
+function cards() {
+  const p = S.plan || {};
+  fill($('cards'), ...['SENSEX', 'NIFTY'].map((s) => {
+    const x = p[s], px = S.tick && S.tick.px[s] ? num(S.tick.px[s].ltp, 1) : '–', c = el('button', 'card' + (s === S.sigsym ? ' on' : ''), el('div', 'top', el('span', '', s), el('span', 'n', px)));
+    c.dataset.sym = s; c.onclick = () => { S.sigsym = s; sigPage(); if (!S.candles[s]) askCandles(); };
+    if (!x) { c.append(el('h1', 'mut', p.err ? 'Not available' : 'Waiting for the droplet'), el('p', '', p.err || (S.conn === 'ok' ? 'If this stays, the droplet needs the newer server.' : ''))); return c; }
+    c.append(el('h1', x.state === 'CE' ? 'up' : x.state === 'PE' ? 'dn' : x.state === 'closed' ? 'mut' : '', x.head), el('p', '', x.text));
+    x.steps.forEach((k, i) => c.append(el('div', 'step', el('span', MARK[k.ok][0], MARK[k.ok][1]), el('span', '', ['Candle', 'OI', 'Room'][i]), el('span', '', k.text))));
+    for (const r of S.pos ? S.pos.rows.filter((q) => q.qty && q.ts.startsWith(s)) : []) c.append(el('div', 'hold', el('span', '', `You hold ${r.ts}, ${r.stop ? `stop ₹${num(r.stop, 1)}` : 'no stop'}`), el('b', tone(r.pnl), sgn(r.pnl, (v) => '₹' + num(v)))));
+    return c;
+  }));
+}
+function sigPage() {
+  cards(); const s = S.sigsym, o = S.oi, rows = S.candles[s], bars3 = rows ? agg(rows, 3) : [];
+  $('sighead').textContent = rows ? `${s}, 3-minute candles` : `${s}, loading chart`;
+  if (!sgc) {
+    sgc = LC.createChart($('sigchart'), theme);
+    sgs = sgc.addCandlestickSeries({ upColor: '#35b57c', downColor: '#e5605a', wickUpColor: '#35b57c', wickDownColor: '#e5605a', borderVisible: false, priceFormat: { type: 'price', precision: 1, minMove: 0.1 } });
+    sgs.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.3 } });
+    sgh = sgc.addHistogramSeries({ priceScaleId: 'oi', priceLineVisible: false, lastValueVisible: false }); sgh.priceScale().applyOptions({ scaleMargins: { top: 0.76, bottom: 0 } });
+  }
+  sgs.setData(bars3); sgLines.forEach((l) => sgs.removePriceLine(l)); sgLines = [];
+  const w = o && o.walls[s]; if (w) sgLines = [[w[0], '#a65b57', 'Call wall'], [w[1], '#3f8a68', 'Put wall']].map(([price, color, title]) => sgs.createPriceLine({ price, color, title, lineWidth: 1, lineStyle: 2, axisLabelVisible: true }));
+  const at = (hm) => { const t = Date.parse(`${o.day}T${hm}:00Z`) / 1000; return t - t % 180; }, h = {}, or = (o && o.rows[s]) || [];
+  for (let i = 1; i < or.length; i++) { const a = or[i], b = or[i - 1]; if (a[9] === b[9] && a[10] === b[10]) h[at(a[0])] = (h[at(a[0])] || 0) + (a[3] - b[3]) - (a[2] - b[2]); }
+  sgh.setData(Object.keys(h).map(Number).sort((a, b) => a - b).map((time) => ({ time, value: h[time], color: h[time] >= 0 ? '#35b57c99' : '#e5605a99' })));
+  const mine = S.feed.filter((f) => f.sym === s), have = new Set(bars3.map((b) => b.time));
+  sgs.setMarkers(!o ? [] : mine.filter((f) => f.kind === 'signal' && have.has(at(f.time))).map((f) => ({ time: at(f.time), position: f.side === 'CE' ? 'belowBar' : 'aboveBar', shape: f.side === 'CE' ? 'arrowUp' : 'arrowDown', color: f.side === 'CE' ? '#35b57c' : '#e5605a', text: f.side + (/✓ BUY/.test(f.status) ? ' bought' : '') })).sort((a, b) => a.time - b.time));
+  if (bars3.length && sgFit !== s) { sgFit = s; sgc.timeScale().setVisibleLogicalRange({ from: bars3.length - 80, to: bars3.length + 4 }); }
+  $('didhead').textContent = `What the bot did in ${s}` + (o && !o.today ? `, ${o.day}` : '');
+  fill($('sigfeed'), ...(mine.length ? mine.slice().reverse().map((f) => el('div', 'item', el('time', '', f.time), el('div', '', el('b', f.kind === 'skip' ? 'mut' : f.side === 'CE' ? 'up' : 'dn', f.kind === 'signal' ? 'Signal ' + f.title : f.title), el('p', '', f.text), f.status ? el('p', /✓/.test(f.status) ? 'up' : 'warn', f.status) : null))) : [el('div', 'empty', 'Nothing yet.')]));
 }
 
 // ── positions ──
@@ -213,9 +254,10 @@ function setPage() {
 
 function render() {
   const p = S.page; if (p === 'desk') { seg($('syms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY'], ['BANKNIFTY', 'BANK']], S.sym, (v) => { S.sym = v; render(); if (!S.candles[v]) askCandles(); }); seg($('tfs'), [1, 3, 5, 15].map((t) => [t, t + ' min']), S.tf, (v) => { S.tf = v; render(); }); drawChart(true); attn(); dirPanel(); renderAlerts(); }
+  if (p === 'sig') { sigPage(); if (!S.candles[S.sigsym]) askCandles(); }
   if (p === 'pos') posPage(); if (p === 'oi') oiPage(); if (p === 'bots') botsPage(); if (p === 'set') setPage(); stopBtn();
 }
 $('stop').onclick = askStop;
 setInterval(() => { if (S.conn === 'ok' && S.tick && S.tick.open) askCandles2(); }, 120000);
-function askCandles2() { const keep = chart && chart.timeScale().getVisibleLogicalRange(); askCandles(); if (keep) setTimeout(() => chart.timeScale().setVisibleLogicalRange(keep), 1500); }
+function askCandles2() { if (S.page === 'sig') return askCandles(); const keep = chart && chart.timeScale().getVisibleLogicalRange(); askCandles(); if (keep) setTimeout(() => chart.timeScale().setVisibleLogicalRange(keep), 1500); }
 desk.getCfg().then((c) => { S.cfg = c; go('desk'); if (c.demo) demo(); else connect(); });

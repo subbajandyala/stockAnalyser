@@ -12,6 +12,7 @@ MPT_KEY_FILE. Kite is polled only while an app is connected.
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import csv
@@ -32,7 +33,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 ROOT = pathlib.Path(os.environ.get("MPT_ROOT", "/root/stockAnalyser"))
 PULSE = pathlib.Path(os.environ.get("MPT_PULSE", "/root/pulse"))
@@ -200,7 +201,8 @@ def oi_rows(day: str, sym: str) -> list:
         for r in csv.DictReader(fh):
             with contextlib.suppress(TypeError, ValueError, KeyError):
                 out.append([r["time"][:5]] + [float(r[k] or 0) for k in
-                                              ("spot", "ce_chg", "pe_chg", "ce_prem", "pe_prem", "fut", "ce_oi", "pe_oi", "atm")])
+                                              ("spot", "ce_chg", "pe_chg", "ce_prem", "pe_prem", "fut", "ce_oi", "pe_oi", "atm")]
+                           + [r.get("expiry") or ""])
     return out
 
 
@@ -400,6 +402,113 @@ def resume_oi() -> list:
     return ["OI bot was not stopped"]
 
 
+# ───────────────────────── OI + chart: what the bot is waiting for ─────────────────────────
+_rules: dict = {"sig": None}
+
+
+def bot_rules() -> dict:
+    """The candle and OI rules, taken from the installed bot's own file, so this page can never disagree with it.
+    Only these small functions are loaded; the bot itself is not started."""
+    p = ROOT / "scripts" / "oi_trend_bot.py"
+    sig = p.stat().st_mtime
+    if _rules["sig"] != sig:
+        want = {"mins", "same_set", "candle_name", "candle3", "oi_side"}
+        body = [n for n in ast.parse(p.read_text(encoding="utf-8")).body if isinstance(n, ast.FunctionDef) and n.name in want]
+        if {n.name for n in body} != want:
+            raise RuntimeError("the bot's candle rules were not found")
+        ns: dict = {"datetime": dt}
+        exec(compile(ast.fix_missing_locations(ast.Module([ast.ImportFrom("__future__", [ast.alias("annotations")], 0), *body], [])), str(p), "exec"), ns)
+        _rules.update(ns, sig=sig)
+    return _rules
+
+
+def plan(sym: str, now: dt.datetime, bars: list, rows: list, walls: list | None, feed: list, e: dict) -> dict:
+    """The bot's three checks for one index in plain words. bars = [(datetime, o, h, l, c)], rows = oi_rows()."""
+    R = bot_rules()
+    num = lambda k, d: float(e.get(k) or d)                                                         # noqa: E731
+    lo, hi, win = num("OITR_CANDLE_MIN", 1.2), num("OITR_CANDLE_MAX", 2), int(num("OITR_OI_WIN", 3))
+    hm, m = now.strftime("%H:%M"), now.hour * 60 + now.minute
+    word = {"CE": "bullish", "PE": "bearish"}
+    step = lambda ok, text, side=None: {"ok": ok, "text": text, "side": side}                       # noqa: E731
+
+    c = R["candle3"](bars, now.date(), m - 1) if bars else None
+    good = bool(c and c["side"] and lo <= c["mult"] < hi)
+    if not c:
+        s1 = step(None, "No candle to read right now")
+    elif not c["side"]:
+        s1 = step(None, f"No strong candle yet. The {c['start']} candle is {c['mult']:.1f}× normal size")
+    elif c["mult"] < lo:
+        s1 = step(False, f"{c['label']} at {c['start']}, but small: {c['mult']:.1f}× normal, needs {lo:g}×", c["side"])
+    elif c["mult"] >= hi:
+        s1 = step(False, f"{c['label']} at {c['start']}, but too big: {c['mult']:.1f}× normal. The move may be over", c["side"])
+    else:
+        s1 = step(True, f"{c['label']} at {c['start']}, {c['mult']:.1f}× normal size", c["side"])
+
+    k = ("time", "spot", "ce_chg", "pe_chg", "ce_prem", "pe_prem", "fut", "ce_oi", "pe_oi", "atm", "expiry")
+    d = [dict(zip(k, r)) for r in rows]
+    stale = not d or not 0 <= m - int(d[-1]["time"][:2]) * 60 - int(d[-1]["time"][3:]) <= 3
+    sd, bear, bull = R["oi_side"](d, win) if d and not stale else (None, 0.0, 0.0)
+    amt = f"bullish {bull:+,.0f}, bearish {bear:+,.0f} lots in {win} min"
+    s2 = step(None, "No fresh OI yet") if stale else step(None, f"Not clear: {amt}") if not sd else \
+        step(not good or sd == c["side"], f"{word[sd].capitalize()}: {amt}", sd)
+    if good and not stale and sd != c["side"]:
+        s2["ok"] = False
+
+    side = c["side"] if good else sd
+    spot, room = (d[-1]["spot"] if d else 0), num("OITR_WALL_PCT", 0.15)
+    if not walls or not spot:
+        s3 = step(None, "Walls not known yet")
+    elif side:
+        w = walls[0] if side == "CE" else walls[1]
+        gap = (w - spot) * (1 if side == "CE" else -1)
+        near = abs(w - spot) / spot * 100 < room
+        s3 = step(not near, f"{'Call wall' if side == 'CE' else 'Put wall'} {w:,} is " +
+                  ("too close: " if near else "") + f"{abs(gap):,.0f} points " + ("away" if gap >= 0 else "behind the price"))
+    else:
+        s3 = step(None, f"Call wall {walls[0]:,} above, put wall {walls[1]:,} below")
+
+    exp = bool(d) and d[-1]["expiry"].split("+")[0] == str(now.date())
+    clock = lambda v: (lambda x: f"{x[:-2].zfill(2)}:{x[-2:]}")(v.replace(":", ""))                 # noqa: E731
+    frm = clock(e.get("OITR_FROM") or "0930")
+    until = clock((e.get("OITR_EXPIRY_UNTIL") or "1430") if exp else (e.get("OITR_UNTIL") or "1500"))
+    last = next((f for f in reversed(feed) if f["sym"] == sym and f["kind"] == "signal" and f["side"] == side), None)
+    since = lambda f: m - int(f["time"][:2]) * 60 - int(f["time"][3:]) if f else 999               # noqa: E731
+    ago, bought = since(last), bool(last) and "✓ BUY" in last.get("status", "")
+    skip = next((f for f in reversed(feed) if f["sym"] == sym and f["kind"] == "skip" and f["side"] == side), None)
+    opt = {"CE": "call (CE)", "PE": "put (PE)"}
+    if e.get("OITR_ENTRY") != "candle":
+        st, head, text = "closed", "The bot is not using candle + OI", "This page follows the candle + OI entry, which is switched off."
+    elif not market_open(now):
+        st, head, text = "closed", "Market is closed", f"The bot looks for trades from {frm}."
+    elif hm < frm:
+        st, head, text = "closed", f"The bot starts at {frm}", "The first minutes are too jumpy, so it only watches."
+    elif hm > until:
+        st, head, text = "closed", f"No new trades after {until}", "Today is expiry day, so it stops earlier." if exp else "It only manages open trades now."
+    elif not c or stale:
+        st, head, text = "wait", "Waiting for data", "The candle or the OI has not arrived yet."
+    elif not good:
+        st, head = "wait", "Waiting for a strong candle"
+        text = f"OI is {word[sd]}. A strong {'bull' if sd == 'CE' else 'bear'} candle would complete the signal." if sd else \
+            "OI is not clear either. Nothing to do."
+    elif sd != c["side"]:
+        st, head = "wait", f"Candle is {word[c['side']]}, OI does not agree"
+        text = f"OI is {word[sd]}, so the bot stays out." if sd else "OI is not clear, so the bot stays out."
+    elif s3["ok"] is False:
+        st, head, text = "wait", f"{word[side].capitalize()}, but too close to a wall", "Price often turns at a wall, so the bot stays out."
+    elif 0 <= ago <= 2 and not bought:
+        st, head = side, f"{word[side].capitalize()}: candle and OI agree"
+        text = f"The bot signalled a {opt[side]} at {last['time']} but did not buy: {last.get('status') or 'no order in the log yet'}."
+    elif 0 <= since(skip) <= 1:
+        st, head = side, f"{word[side].capitalize()}: candle and OI agree"
+        text = f"The bot skipped it at {skip['time']}: {skip['text']}."
+    elif bought and 0 <= ago < num("OITR_CANDLE_COOLDOWN", 15):
+        st, head = side, f"{word[side].capitalize()}: candle and OI agree"
+        text = f"The bot bought a {opt[side]} at {last['time']}. It waits {num('OITR_CANDLE_COOLDOWN', 15):.0f} minutes between signals."
+    else:
+        st, head, text = side, f"{word[side].capitalize()}: candle and OI agree", f"This is the setup for a {opt[side]} buy."
+    return {"state": st, "head": head, "text": text, "steps": [s1, s2, s3], "from": frm, "until": until}
+
+
 # ───────────────────────── hub ─────────────────────────
 
 class Hub:
@@ -415,6 +524,8 @@ class Hub:
         self.fired: dict = {}
         self.alerts: list = []
         self.hist: dict = {}
+        self.live: dict = {}
+        self.asked: dict = {}
         self.day = ""
         self.fail: list = []
         self.wake = asyncio.Event()
@@ -471,6 +582,15 @@ class Hub:
             except Exception:
                 live = False
             t = now_ist()
+            if live and market_open(t):                                  # the newest minutes, until Kite has them
+                ep = int(t.replace(second=0, microsecond=0, tzinfo=dt.timezone.utc).timestamp())
+                for n in ("NIFTY", "SENSEX"):
+                    if p := self.px.get(n):
+                        b = self.live.setdefault(n, {})
+                        o = b.get(ep)
+                        b[ep] = [o[0], max(o[1], p), min(o[2], p), p] if o else [p] * 4
+                        for old in [x for x in b if x < ep - 900]:
+                            del b[old]
             d = {"px": {n: dict(self.day_info.get(n, {}), ltp=self.px.get(n) or self.day_info.get(n, {}).get("ltp"))
                         for n in (*INDEX, "VIX")},
                  "feed": live, "open": market_open(t), "now": t.strftime("%H:%M:%S"), "min": t.strftime("%Y-%m-%dT%H:%M")}
@@ -585,9 +705,40 @@ class Hub:
                     print("bots loop:", repr(ex), flush=True)
             await self.nap(10)
 
-    async def candles(self, sym: str) -> dict:
+    async def plans(self) -> None:
+        """OI + Chart page: every 2 s, the same checks the bot makes once a minute."""
+        while True:
+            await self.nap(2)
+            if not self.clients:
+                continue
+            out, now = {}, now_ist()
+            try:
+                e, day = read_env(ROOT / ".env"), str(now.date())
+                ep = int(now.replace(second=0, microsecond=0, tzinfo=dt.timezone.utc).timestamp())
+                for n in ("NIFTY", "SENSEX"):
+                    rows = self.hist.get(n, (0, []))[1]
+                    due = market_open(now) and now.second >= 8 and (not rows or rows[-1][0] < ep - 60)
+                    if (due or not rows) and time.time() - self.asked.get(n, 0) > 20:
+                        self.asked[n] = time.time()
+                        with contextlib.suppress(Exception):             # no Kite: the live prices still fill the bars
+                            rows = (await self.candles(n, 0))["rows"]
+                    by = {x: v for x, v in self.live.get(n, {}).items() if not rows or x >= rows[-1][0]}
+                    if rows and rows[-1][0] < ep:
+                        by.pop(rows[-1][0], None)                        # Kite's own finished minute wins
+                    bars = [(dt.datetime.fromtimestamp(r[0], dt.timezone.utc).replace(tzinfo=None), *r[1:5])
+                            for r in rows if r[0] not in by] + \
+                           [(dt.datetime.fromtimestamp(x, dt.timezone.utc).replace(tzinfo=None), *v) for x, v in sorted(by.items())]
+                    mine = self.log.day == day
+                    out[n] = plan(n, now, bars, oi_rows(day, n), self.log.walls.get(n) if mine else None,
+                                  self.log.feed if mine else [], e)
+            except Exception as ex:
+                out = {"err": str(ex)[:160]}
+            if out != self.last.get("plan"):
+                await self.send("plan", out)
+
+    async def candles(self, sym: str, keep: float | None = None) -> dict:
         t, rows = self.hist.get(sym, (0, []))
-        if time.time() - t > (120 if market_open() else 900):
+        if time.time() - t > (keep if keep is not None else 120 if market_open() else 900):
             n = now_ist()
             data = await asyncio.to_thread(self.kite.get, f"/instruments/historical/{INDEX[sym][0]}/minute", {
                 "from": f"{n.date() - dt.timedelta(days=6)} 09:15:00", "to": n.strftime("%Y-%m-%d %H:%M:%S")})
@@ -661,7 +812,7 @@ async def health(_):
 @contextlib.asynccontextmanager
 async def life(_):
     key()
-    tasks = [asyncio.create_task(f()) for f in (HUB.ticks, HUB.quotes, HUB.oi, HUB.positions, HUB.bots)]
+    tasks = [asyncio.create_task(f()) for f in (HUB.ticks, HUB.quotes, HUB.oi, HUB.positions, HUB.bots, HUB.plans)]
     yield
     for t in tasks:
         t.cancel()

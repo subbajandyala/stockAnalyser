@@ -176,5 +176,42 @@ class Wire(unittest.TestCase):
         asyncio.run(go())
 
 
+BOT = pathlib.Path("/root/stockAnalyser/scripts/oi_trend_bot.py")
+
+
+@unittest.skipUnless(BOT.exists() and "def candle3(" in BOT.read_text(), "needs the installed bot")
+class Plan(unittest.TestCase):
+    E = {"OITR_ENTRY": "candle"}
+
+    def go(self, last, bull, bear, wall=25500, at="10:05", feed=()):
+        (T / "r/scripts").mkdir(exist_ok=True)
+        (T / "r/scripts/oi_trend_bot.py").write_text(BOT.read_text())
+        day, bars = dt.datetime(2026, 12, 30), []
+        for d in (day - dt.timedelta(days=1), day):
+            for i in range(555, 930 if d < day else 603):
+                bars.append((d + dt.timedelta(minutes=i), 25000, 25005, 24995, 25000))
+        t = day + dt.timedelta(minutes=603)
+        bars += [(t, *last), (t + dt.timedelta(minutes=1), last[3], last[3], last[3], last[3])]
+        rows = [[f"10:0{i}", 25010, bear * (i == 5), bull * (i == 5), 0, 0, 0, 4e5, 4e5, 25000, "2027-01-05"] for i in range(6)]
+        return S.plan("NIFTY", day + dt.timedelta(hours=int(at[:2]), minutes=int(at[3:])), bars, rows, [wall, 24500], list(feed), self.E)
+
+    BULL = (25000, 25014, 25000, 25013)
+
+    def test_states(self):
+        self.assertEqual(self.go(self.BULL, 9000, 500)["state"], "CE")
+        self.assertEqual([s["ok"] for s in self.go(self.BULL, 9000, 500)["steps"]], [True, True, True])
+        self.assertIn("does not agree", self.go(self.BULL, 500, 9000)["head"])
+        self.assertIn("not clear", self.go(self.BULL, 5000, 4900)["text"])
+        self.assertIn("too close", self.go(self.BULL, 9000, 500, wall=25030)["head"])
+        self.assertIn("Waiting for a strong", self.go((25000, 25005, 24995, 25000), 9000, 500)["head"])
+        sig = {"sym": "NIFTY", "kind": "signal", "side": "CE", "time": "10:00", "status": "order ✓ BUY 1 lot"}
+        no = dict(sig, time="10:04", status="no order — funds ₹1 < 1 lot")
+        skip = dict(sig, kind="skip", time="10:05", text="SENSEX trade running")
+        self.assertIn("did not buy: no order — funds", self.go(self.BULL, 9000, 500, feed=[no])["text"])
+        self.assertIn("skipped it at 10:05: SENSEX trade", self.go(self.BULL, 9000, 500, feed=[skip])["text"])
+        self.assertIn("bought a call", self.go(self.BULL, 9000, 500, feed=[sig])["text"])
+        self.assertEqual(self.go(self.BULL, 9000, 500, at="16:00")["state"], "closed")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ window.startDemo = function (emit) {
     let ce = 0, pe = 0; rows[s] = [];
     for (let i = 1; i <= mins; i++) {
       ce += (i < 45 ? 1500 : i < 95 ? 9500 : 3800) * (1 + rnd()); pe += (i < 45 ? 7200 : i < 95 ? 2600 : 7900) * (1 + rnd());
-      rows[s].push([hm(i), hist[s][i][4], ce, pe, 180, 120, hist[s][i][4] + 60, 900000, 820000, Math.round(hist[s][i][4] / 50) * 50]);
+      rows[s].push([hm(i), hist[s][i][4], ce, pe, 180, 120, hist[s][i][4] + 60, 900000, 820000, 0, '']);
     }
   }
   const r = Math.round, n = spots.NIFTY, x = spots.SENSEX, step = (v, k, d) => (Math.floor(v / k) + d) * k;
@@ -46,7 +46,12 @@ window.startDemo = function (emit) {
       orders: [{ time: '11:12', ts: 'SENSEX DEMO 82100 CE', side: 'BUY', qty: 40, price: 412.5, status: 'COMPLETE', tag: 'oitrend' }, { time: '11:12', ts: 'SENSEX DEMO 82100 CE', side: 'SELL', qty: 40, price: 333, status: 'TRIGGER PENDING', tag: 'oitrend' }],
       rejected: [{ ts: 'NIFTY DEMO 25200 PE', side: 'SELL', n: 4, last: '10:22', why: 'Insufficient funds' }], n_rejected: 4, funds: 2150, pnl: a.pnl + b.pnl + 1240, at: '11:37:00' });
   };
+  const plan = (agree) => emit('plan', {
+    SENSEX: agree ? { state: 'CE', head: 'Bullish: candle and OI agree', text: 'This is the setup for a call (CE) buy.', steps: [{ ok: true, text: 'Strong bull candle at 11:36, 1.5× normal size' }, { ok: true, text: 'Bullish: bullish +21,400, bearish +3,100 lots in 3 min' }, { ok: true, text: `Call wall ${num(step(x, 500, 2))} is ${num(step(x, 500, 2) - x)} points away` }] }
+      : { state: 'wait', head: 'Waiting for a strong candle', text: 'OI is bullish. A strong bull candle would complete the signal.', steps: [{ ok: null, text: 'No strong candle yet. The 11:36 candle is 0.7× normal size' }, { ok: true, text: 'Bullish: bullish +21,400, bearish +3,100 lots in 3 min' }, { ok: true, text: `Call wall ${num(step(x, 500, 2))} is ${num(step(x, 500, 2) - x)} points away` }] },
+    NIFTY: { state: 'wait', head: 'Candle is bearish, OI does not agree', text: 'OI is not clear, so the bot stays out.', steps: [{ ok: true, text: 'Strong bear candle at 11:36, 1.3× normal size' }, { ok: false, text: 'Not clear: bullish +9,800, bearish +12,300 lots in 3 min' }, { ok: true, text: `Put wall ${num(step(n, 100, -1))} is ${num(n - step(n, 100, -1))} points away` }] } });
   const tick = () => {
+    if (i % 10 === 0) plan(i % 20 === 0);
     for (const s in spots) spots[s] += rnd() * base[s][1] * 0.4;
     ce += rnd() * 3; if (i % 4 === 0) pos();
     const now = new Date((t0 + mins * 60 + i++) * 1000).toISOString(), px = { VIX: { ltp: 12.68, prev: 13.1 } };

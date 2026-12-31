@@ -8,12 +8,14 @@ const until = async (f, what) => { for (let i = 0; i < 80; i++) { if (await f())
   const errs = [], dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mpt-'));
   let app = await open(dir, true), w = await app.firstWindow(); w.on('pageerror', (e) => errs.push(String(e)));
   await w.waitForSelector('.conn.demo'); await w.waitForTimeout(2500);
-  for (const [n, id] of [['Live desk', 'desk'], ['Positions', 'pos'], ['OI live', 'oi'], ['Bots', 'bots'], ['Settings', 'set']]) {
+  for (const [n, id] of [['Live desk', 'desk'], ['OI + Chart', 'sig'], ['Positions', 'pos'], ['OI live', 'oi'], ['Bots', 'bots'], ['Settings', 'set']]) {
     await w.click(`nav button:has-text("${n}")`); await w.waitForTimeout(900);
     assert.equal(await w.locator('.page.on').getAttribute('id'), 'p-' + id);
     assert.ok(await w.evaluate(() => document.documentElement.scrollWidth <= innerWidth), n + ' is wider than the window');
     await w.screenshot({ path: path.join(shots, id + '.png') });
   }
+  await w.click('nav button:has-text("OI + Chart")'); await w.click('.card[data-sym=NIFTY]'); await w.waitForTimeout(700); assert.match(await w.textContent('#sighead'), /NIFTY, 3-minute/); assert.equal(await w.locator('.step').count(), 6);
+  await w.screenshot({ path: path.join(shots, 'sig2.png') });
   await w.click('#stop'); await w.screenshot({ path: path.join(shots, 'stop.png') });
   await w.click('dialog .danger'); await w.waitForSelector('dialog:has-text("no new buys")'); await w.click('dialog button');
   assert.match(await w.textContent('#stop'), /No bot is buying/); await app.close();
