@@ -1,0 +1,62 @@
+// Made-up numbers, so the app can be tried before it is connected. Nothing here comes from a real account.
+window.startDemo = function (emit) {
+  let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5;
+  const day = '2026-01-15', t0 = Date.parse(day + 'T09:15:00Z') / 1000, mins = 142;
+  const base = { NIFTY: [25210, 7], SENSEX: [82120, 23], BANKNIFTY: [58440, 19] }, hist = {}, prev = {}, spots = {};
+  for (const s in base) {
+    let p = base[s][0]; prev[s] = p - base[s][1] * 6; hist[s] = []; const k = base[s][1];
+    for (let i = 0; i <= mins; i++) {
+      const drift = i < 45 ? 0.45 : i < 95 ? -0.4 : 0.22, o = p, c = p + (rnd() * 2 + drift) * k;
+      hist[s].push([t0 + i * 60, o, Math.max(o, c) + Math.abs(rnd()) * k, Math.min(o, c) - Math.abs(rnd()) * k, c]); p = c;
+    }
+    spots[s] = p;
+  }
+  const hm = (i) => new Date((t0 + i * 60) * 1000).toISOString().slice(11, 16), rows = {};
+  for (const s of ['NIFTY', 'SENSEX']) {
+    let ce = 0, pe = 0; rows[s] = [];
+    for (let i = 1; i <= mins; i++) {
+      ce += (i < 45 ? 1500 : i < 95 ? 9500 : 3800) * (1 + rnd()); pe += (i < 45 ? 7200 : i < 95 ? 2600 : 7900) * (1 + rnd());
+      rows[s].push([hm(i), hist[s][i][4], ce, pe, 180, 120, hist[s][i][4] + 60, 900000, 820000, Math.round(hist[s][i][4] / 50) * 50]);
+    }
+  }
+  const r = Math.round, n = spots.NIFTY, x = spots.SENSEX, step = (v, k, d) => (Math.floor(v / k) + d) * k;
+  const levels = { NIFTY: [[r(n - 31), 'Pivot'], [r(n - 78), 'S1'], [r(n + 42), 'R1'], [step(n, 100, 2), 'CE wall']],
+    SENSEX: [[r(x - 96), 'Pivot'], [r(x - 240), 'S1'], [r(x + 130), 'R1'], [step(x, 500, 2), 'CE wall']] };
+  emit('hello', { version: 'demo', alerts: [
+    { id: 'a', time: '10:41', sev: 1, title: 'Signal, not bought: NIFTY 25200 PE', text: '₹118.4 · no order — funds ₹2,150 < 1 lot' },
+    { id: 'b', time: '11:12', sev: 2, title: 'Bought SENSEX 82100 CE', text: '₹412 · order ✓ BUY 2 lots (40) @ ₹412.5' },
+    { id: 'c', time: '11:29', sev: 3, title: 'NIFTY DEMO 25300 CE', text: 'no stop loss' }] });
+  emit('oi', { day, today: true, rows, levels, walls: { NIFTY: [step(n, 100, 2), step(n, 100, -1)], SENSEX: [step(x, 500, 2), step(x, 500, -1)] },
+    bias: { NIFTY: { bias: 'NEUTRAL', diff: 4 }, SENSEX: { bias: 'BULLISH', diff: 23 } } });
+  emit('feed', [
+    { kind: 'signal', sym: 'NIFTY', side: 'PE', time: '10:41', strike: '25200', prem: 118.4, title: 'NIFTY 25200 PE', text: 'Strong bear candle 10:39 (1.5× normal)', status: 'no order — funds ₹2,150 < 1 lot' },
+    { kind: 'skip', sym: 'NIFTY', side: 'CE', time: '10:58', title: 'NIFTY CE skipped', text: 'at the resistance wall 25300' },
+    { kind: 'skip', sym: 'SENSEX', side: '', time: '11:03', title: 'SENSEX Bullish engulfing 11:00 (1.3× normal)', text: '3-min OI not clear' },
+    { kind: 'signal', sym: 'SENSEX', side: 'CE', time: '11:12', strike: '82100', prem: 412, title: 'SENSEX 82100 CE', text: 'Strong bull candle 11:09 (1.6× normal)', status: 'order ✓ BUY 2 lots (40) @ ₹412.5' }]);
+  const bots = [['oi', 'OI bot', 'NIFTY and SENSEX, candle + 3-min OI entry', 'ok', 'on'], ['pulse', 'NIFTY Pulse', 'NIFTY 5-min pullbacks', 'ok', 'off'],
+    ['chart', 'Chart bot', '3-min candles', 'ok', 'off'], ['oimon', 'OI monitor', 'All F&O stocks', 'late', 'off'], ['gamma', 'Gamma bot', 'Expiry day only', 'idle', 'none']]
+    .map(([id, name, what, state, orders]) => ({ id, name, what, state, orders, age: state === 'late' ? 17 : 0.6 }));
+  emit('bots', bots);
+  let ce = 431, i = 0;
+  const pos = () => {
+    const a = { ts: 'SENSEX DEMO 82100 CE', product: 'MIS', qty: 40, avg: 412.5, ltp: ce, pnl: (ce - 412.5) * 40, value: ce * 40, stop: 350.6, peak: 446, days: 7, warn: [] };
+    const b = { ts: 'NIFTY DEMO 25300 CE', product: 'NRML', qty: 130, avg: 141, ltp: 112.3, pnl: -28.7 * 130, value: 112.3 * 130, stop: null, peak: 158, days: 1,
+      warn: [['no_stop', 3, 'no stop loss'], ['loss', 2, 'down 20% from your buy price'], ['expiry', 2, 'expires tomorrow']] };
+    emit('pos', { rows: [b, a, { ts: 'NIFTY DEMO 25200 PE', product: 'MIS', qty: 0, avg: 0, ltp: 96, pnl: 1240, value: 0, stop: null, warn: [] }], warns: [],
+      orders: [{ time: '11:12', ts: 'SENSEX DEMO 82100 CE', side: 'BUY', qty: 40, price: 412.5, status: 'COMPLETE', tag: 'oitrend' }, { time: '11:12', ts: 'SENSEX DEMO 82100 CE', side: 'SELL', qty: 40, price: 333, status: 'TRIGGER PENDING', tag: 'oitrend' }],
+      rejected: [{ ts: 'NIFTY DEMO 25200 PE', side: 'SELL', n: 4, last: '10:22', why: 'Insufficient funds' }], n_rejected: 4, funds: 2150, pnl: a.pnl + b.pnl + 1240, at: '11:37:00' });
+  };
+  const tick = () => {
+    for (const s in spots) spots[s] += rnd() * base[s][1] * 0.4;
+    ce += rnd() * 3; if (i % 4 === 0) pos();
+    const now = new Date((t0 + mins * 60 + i++) * 1000).toISOString(), px = { VIX: { ltp: 12.68, prev: 13.1 } };
+    for (const s in spots) px[s] = { ltp: spots[s], prev: prev[s] };
+    emit('tick', { px, feed: true, open: true, now: now.slice(11, 19), min: now.slice(0, 16) });
+  };
+  tick(); const id = setInterval(tick, 1000);
+  return { send(m) {
+    if (m.op === 'candles') emit('candles', { sym: m.sym, rows: hist[m.sym] });
+    if (m.op === 'stop_all') { bots[0].orders = 'stopped'; emit('did', ['OI bot: no new buys, exits still work']); emit('bots', bots); }
+    if (m.op === 'resume_oi') { bots[0].orders = 'on'; emit('did', ['OI bot: new buys are on again']); emit('bots', bots); }
+  }, close() { clearInterval(id); } };
+};

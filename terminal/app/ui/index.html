@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ws:">
+<title>MarketPulse Terminal</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div id="quotes" class="quotes"></div>
+  <div class="status">
+    <span id="conn" class="conn"><i></i><b></b></span>
+    <time id="clock">--:--:--</time>
+    <button id="stop" class="stop">Stop all buying</button>
+  </div>
+</header>
+<nav id="nav"></nav>
+<main>
+  <div id="banner" class="banner" hidden></div>
+  <section id="p-desk" class="page desk">
+    <div class="panel chartbox">
+      <div class="bar"><div id="syms" class="seg"></div><div id="tfs" class="seg"></div><span id="chartnote" class="note"></span></div>
+      <div id="chart" class="chart"></div>
+    </div>
+    <div class="side">
+      <div class="panel" id="attn"></div>
+      <div class="panel" id="oidir"></div>
+      <div class="panel grow"><h2>Alerts</h2><div id="alerts" class="list"></div></div>
+    </div>
+  </section>
+  <section id="p-pos" class="page"></section>
+  <section id="p-oi" class="page oi">
+    <div class="bar"><div id="oisyms" class="seg"></div><span id="oinote" class="note"></span></div>
+    <div id="oistats" class="stats"></div>
+    <div class="panel chartbox"><div class="bar"><h2>OI change today, in lakh lots</h2><span class="key"><i class="up"></i>Bullish OI <i class="dn"></i>Bearish OI</span></div><div id="oichart" class="chart"></div></div>
+    <div class="panel chartbox small"><h2 id="spothead">Index</h2><div id="spotchart" class="chart"></div></div>
+  </section>
+  <section id="p-bots" class="page"></section>
+  <section id="p-set" class="page"></section>
+</main>
+<dialog id="dlg"></dialog>
+<script src="../node_modules/lightweight-charts/dist/lightweight-charts.standalone.production.js"></script>
+<script src="demo.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

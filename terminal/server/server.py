@@ -1,0 +1,677 @@
+"""
+MarketPulse Terminal — the droplet side of the Windows app.
+
+Reads what the bots already produce (Redis ticks, oi_trend.log, data/oitrend/<day>/*.csv) and Kite's positions,
+orders and funds, and streams it to the app over one WebSocket. It never places, changes or cancels an order.
+The only things it can change are the bots' own buy switches in .env (STOP ALL / resume the OI bot).
+
+Access: binds to MPT_HOST only (the droplet's Tailscale address) and every connection must send the key kept in
+MPT_KEY_FILE. Kite is polled only while an app is connected.
+
+  MPT_HOST=100.x.y.z python server.py        MPT_PORT (8765) · MPT_ROOT (/root/stockAnalyser) · MPT_PULSE · MPT_IOS
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import csv
+import datetime as dt
+import hmac
+import json
+import os
+import pathlib
+import re
+import secrets
+import tempfile
+import time
+
+import redis.asyncio as aioredis
+import requests
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route, WebSocketRoute
+from starlette.websockets import WebSocket, WebSocketDisconnect
+
+VERSION = "1.0.0"
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+ROOT = pathlib.Path(os.environ.get("MPT_ROOT", "/root/stockAnalyser"))
+PULSE = pathlib.Path(os.environ.get("MPT_PULSE", "/root/pulse"))
+IOS = pathlib.Path(os.environ.get("MPT_IOS", "/root/ios"))
+KEY_FILE = pathlib.Path(os.environ.get("MPT_KEY_FILE", "/root/.marketpulse_terminal_key"))
+INDEX = {"NIFTY": (256265, "NSE:NIFTY 50"), "SENSEX": (265, "BSE:SENSEX"), "BANKNIFTY": (260105, "NSE:NIFTY BANK")}
+VIX = "NSE:INDIA VIX"
+MONTHS = {**{str(i): i for i in range(1, 10)}, "O": 10, "N": 11, "D": 12}
+
+
+def now_ist() -> dt.datetime:
+    return dt.datetime.now(IST).replace(tzinfo=None)
+
+
+def market_open(t: dt.datetime | None = None) -> bool:
+    t = t or now_ist()
+    return t.weekday() < 5 and dt.time(9, 15) <= t.time() <= dt.time(15, 30)
+
+
+# ───────────────────────── .env ─────────────────────────
+
+def read_env(p: pathlib.Path) -> dict:
+    out: dict = {}
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def write_env(p: pathlib.Path, changes: dict) -> None:
+    """Set KEY=VALUE lines (None removes the line), keep everything else, replace the file in one step."""
+    p = p.resolve()
+    lines, left = p.read_text(encoding="utf-8").splitlines(), dict(changes)
+    out = []
+    for line in lines:
+        k = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else None
+        if k in changes:
+            if left.get(k) is not None:
+                out.append(f"{k}={left[k]}")
+            left[k] = None                                   # a repeated line goes too
+        else:
+            out.append(line)
+    out += [f"{k}={v}" for k, v in left.items() if v is not None]
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".env.mpt")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out) + "\n")
+    os.chmod(tmp, p.stat().st_mode & 0o777)
+    os.replace(tmp, p)
+
+
+# ───────────────────────── oi_trend.log ─────────────────────────
+
+RE_SCAN = re.compile(r"^\[(\d\d:\d\d)\] (NIFTY|SENSEX|BANKNIFTY) ([\d.]+) · (\w+) \(diff ([+-]?\d+)%\)")
+RE_BUY = re.compile(r"^(\S+) BUY (CE|PE) — (\w+) (\S+) (?:CE|PE) \(([\d-]+)\) @ ₹([\d.]+)\s+\[([^\]]+)\]")
+RE_EXIT = re.compile(r"^(?:\[(\d\d:\d\d):\d\d\] fast: )?(❌ STOP|🚪 EXIT|🔒 LOCK|⏰ EXIT|💰 LOT 1|💰 TARGET|✂️ HALF|🛟 KITE SL|✋ MANUAL) "
+                     r"(CE|PE) — (\w+) (.+?)(?: · exit|: position)")
+RE_SKIP = re.compile(r"^\s+(NIFTY|SENSEX|BANKNIFTY) (\w+) (CE|PE) skipped: (.+)")
+RE_NOTR = re.compile(r"^\s+(NIFTY|SENSEX|BANKNIFTY) (.+?): no trade, (.+)")
+RE_LEVEL = re.compile(r"([^·|]+?) ([\d,]+) \([+-]?\d+\)")
+
+
+class OiLog:
+    """Follows today's part of oi_trend.log → feed items, levels and walls per index."""
+
+    def __init__(self, path: pathlib.Path):
+        self.path, self.want = path, ""
+        self.reset()
+
+    def reset(self) -> None:
+        self.pos, self.day, self.hm, self.sym = 0, "", "", ""
+        self.feed: list = []
+        self.levels: dict = {}
+        self.walls: dict = {}
+        self.bias: dict = {}
+        self.wait: list = []
+        self.cur: dict | None = None
+        self.tail = b""
+        self.last_scan = ""
+
+    def poll(self, today: str) -> list:
+        """Read what was added since the last call → the new feed items."""
+        if not self.path.exists():
+            return []
+        if self.path.stat().st_size < self.pos or today != self.want:       # new file / new day: read again
+            self.reset()
+            self.want = today
+        with self.path.open("rb") as fh:
+            fh.seek(self.pos)
+            data = self.tail + fh.read()
+            self.pos = fh.tell()
+        cut = data.rfind(b"\n") + 1
+        self.tail, n0 = data[cut:], len(self.feed)
+        for line in data[:cut].decode("utf-8", "replace").splitlines():
+            if line.startswith("===== OI trend "):
+                self.day = line.split()[3]
+                if self.day == today:
+                    self.feed, self.levels, self.walls, self.bias, self.wait, self.cur, n0 = [], {}, {}, {}, [], None, 0
+            elif self.day == today:
+                self.line(line)
+        return self.feed[n0:]
+
+    def add(self, item: dict) -> dict:
+        self.feed.append(item)
+        return item
+
+    def line(self, s: str) -> None:
+        m = RE_SCAN.match(s)
+        if m:
+            self.hm, self.sym, self.last_scan = m[1], m[2], m[1]
+            self.bias[m[2]] = {"bias": m[4], "diff": int(m[5])}
+            for w in self.wait:                              # skip lines are printed just before their scan line
+                self.add(dict(w, time=m[1]))
+            self.wait, self.cur = [], None
+            return
+        m = RE_SKIP.match(s)
+        if m:
+            self.wait.append({"kind": "skip", "sym": m[1], "side": m[3], "title": f"{m[1]} {m[3]} skipped",
+                              "text": m[4]})
+            return
+        m = RE_NOTR.match(s)
+        if m:
+            self.wait.append({"kind": "skip", "sym": m[1], "side": "", "title": f"{m[1]} {m[2]}", "text": m[3]})
+            return
+        m = RE_BUY.match(s)
+        if m:
+            self.cur = self.add({"kind": "signal", "sym": m[3], "side": m[2], "time": self.hm, "strike": m[4],
+                                 "expiry": m[5], "prem": float(m[6]), "tag": m[7], "status": "",
+                                 "title": f"{m[3]} {m[4]} {m[2]}", "text": ""})
+            return
+        m = RE_EXIT.match(s)
+        if m:
+            self.cur = self.add({"kind": "exit", "sym": m[4], "side": m[3], "time": m[1] or self.hm,
+                                 "title": f"{m[2].split(' ', 1)[1]} · {m[4]} {m[5]}", "text": ""})
+            return
+        t = s.strip()
+        if self.cur is not None:
+            if t.startswith("why: "):
+                self.cur["text"] += (" · " if self.cur["text"] else "") + t[5:]
+            elif t.startswith("stop: "):
+                self.cur["stop"] = t[6:]
+            elif t.startswith("entry ") and self.cur["kind"] == "exit":
+                self.cur["text"] = t
+            elif t.startswith(("order ✓", "order ✗", "no order", "sell ✗")):
+                self.cur["status"] = t
+        if t.startswith("levels: "):
+            self.levels[self.sym] = [[float(v.replace(",", "")), nm.strip()] for nm, v in
+                                     RE_LEVEL.findall(t[8:].replace("below ", "").replace("above ", ""))]
+        elif " · walls CE " in t:
+            w = re.search(r"walls CE (\d+) .*?/ PE (\d+)", t)
+            if w:
+                self.walls[self.sym] = [int(w[1]), int(w[2])]
+
+
+# ───────────────────────── OI rows ─────────────────────────
+
+def oi_rows(day: str, sym: str) -> list:
+    p = ROOT / "data" / "oitrend" / day / f"{sym}.csv"
+    if not p.exists():
+        return []
+    out = []
+    with p.open(encoding="utf-8") as fh:
+        for r in csv.DictReader(fh):
+            with contextlib.suppress(TypeError, ValueError, KeyError):
+                out.append([r["time"][:5]] + [float(r[k] or 0) for k in
+                                              ("spot", "ce_chg", "pe_chg", "ce_prem", "pe_prem", "fut", "ce_oi", "pe_oi", "atm")])
+    return out
+
+
+def last_day() -> str:
+    """Today when it has data, else the last day that has."""
+    base = ROOT / "data" / "oitrend"
+    days = sorted(d.name for d in base.glob("20??-??-??") if (d / "NIFTY.csv").exists()) if base.exists() else []
+    return days[-1] if days else str(now_ist().date())
+
+
+# ───────────────────────── Kite (read only) ─────────────────────────
+
+class Kite:
+    def __init__(self):
+        self.s = requests.Session()
+
+    def get(self, path: str, params=None):
+        e = read_env(ROOT / ".env")
+        r = self.s.get("https://api.kite.trade" + path, params=params, timeout=8, headers={
+            "X-Kite-Version": "3", "Authorization": f"token {e.get('KITE_API_KEY', '')}:{e.get('KITE_ACCESS_TOKEN', '')}"})
+        if r.status_code != 200:
+            with contextlib.suppress(ValueError):
+                raise RuntimeError(r.json().get("message") or f"Kite {r.status_code}")
+            raise RuntimeError(f"Kite {r.status_code}")
+        return r.json()["data"]
+
+
+_expiry_cache: dict = {}
+
+
+def expiry_of(ts: str, today: dt.date) -> dt.date | None:
+    """Expiry of an option symbol: the bots' instrument list first, else the weekly form (NIFTY2710525200PE)."""
+    if _expiry_cache.get("day") != today:
+        _expiry_cache.clear()
+        _expiry_cache["day"] = today
+        files = sorted((ROOT / "data" / "oitrend").glob("instr_*.json"))
+        if files:
+            with contextlib.suppress(Exception):
+                for name, exps in json.loads(files[-1].read_text()).items():
+                    if name != "_fut":
+                        for x, legs in exps.items():
+                            for leg in legs:
+                                _expiry_cache[leg["ts"]] = dt.date.fromisoformat(x)
+    if ts in _expiry_cache:
+        return _expiry_cache[ts]
+    m = re.match(r"^[A-Z&-]+?(\d\d)([1-9OND])(\d\d)\d+(?:\.\d+)?(?:CE|PE)$", ts)
+    if m:
+        with contextlib.suppress(ValueError):
+            return dt.date(2000 + int(m[1]), MONTHS[m[2]], int(m[3]))
+    return None
+
+
+def underlying(ts: str) -> str:
+    return next((n for n in ("BANKNIFTY", "NIFTY", "SENSEX") if re.match(rf"^{n}\d", ts)), "")
+
+
+def build_positions(net: list, orders: list, gtts: list, funds: float | None, peaks: dict, levels: dict, spots: dict,
+                    now: dt.datetime) -> dict:
+    """Kite's raw lists → what the Positions page shows, with the warnings for each open position."""
+    today, rows, warns = now.date(), [], []
+    stops: dict = {}
+    for o in orders:
+        if o.get("status") in ("TRIGGER PENDING", "OPEN") and o.get("transaction_type") == "SELL" \
+                and o.get("order_type") in ("SL", "SL-M"):
+            stops.setdefault(o["tradingsymbol"], []).append((float(o.get("trigger_price") or 0),
+                                                             int(o.get("pending_quantity") or o.get("quantity") or 0)))
+    for g in gtts:
+        if g.get("status") == "active" and any(x.get("transaction_type") == "SELL" for x in g.get("orders", [])):
+            c = g.get("condition", {})
+            tv = [float(x) for x in c.get("trigger_values", [])]
+            below = [x for x in tv if x < float(c.get("last_price") or 0)] or (tv if len(tv) == 1 else [])
+            if below:
+                stops.setdefault(c.get("tradingsymbol"), []).append((min(below), int(g["orders"][0].get("quantity") or 0)))
+    for p in net:
+        q, ts = int(p.get("quantity") or 0), p["tradingsymbol"]
+        ltp, avg = float(p.get("last_price") or 0), float(p.get("average_price") or 0)
+        row = {"ts": ts, "ex": p.get("exchange"), "product": p.get("product"), "qty": q, "avg": round(avg, 2), "ltp": ltp,
+               "pnl": round(float(p.get("pnl") or 0), 2), "value": round(q * ltp, 2), "stop": None, "warn": []}
+        rows.append(row)
+        if not q:
+            continue
+        opt = ts.endswith(("CE", "PE")) and p.get("exchange") in ("NFO", "BFO")
+        key = f"{ts}|{p.get('product')}"
+        peak = peaks[key] = max(peaks.get(key, 0.0), ltp, avg if q > 0 else 0.0)
+        row["peak"] = round(peak, 2)
+        w = row["warn"]
+        if q > 0 and opt:
+            st = stops.get(ts, [])
+            if st:
+                row["stop"] = max(x[0] for x in st)
+                if sum(x[1] for x in st) < q:
+                    w.append(["part_stop", 2, f"stop covers only {sum(x[1] for x in st)} of {q}"])
+            else:
+                w.append(["no_stop", 3, "no stop loss"])
+            if ltp and avg and ltp <= avg * 0.9:
+                w.append(["loss", 2, f"down {(1 - ltp / avg) * 100:.0f}% from your buy price"])
+            elif ltp and peak > avg * 1.05 and ltp <= peak * 0.85:
+                w.append(["giveback", 2, f"down {(1 - ltp / peak) * 100:.0f}% from its high of ₹{peak:g}"])
+            u = underlying(ts)
+            lv = levels.get(u) or {}
+            if u in spots and spots[u]:
+                if ts.endswith("CE") and lv.get("below") and spots[u] < lv["below"][0] * 0.9998:
+                    w.append(["level", 3, f"{u} broke below {lv['below'][1]} {lv['below'][0]:,.0f}"])
+                if ts.endswith("PE") and lv.get("above") and spots[u] > lv["above"][0] * 1.0002:
+                    w.append(["level", 3, f"{u} broke above {lv['above'][1]} {lv['above'][0]:,.0f}"])
+        if q < 0 and opt:
+            w.append(["short", 3, "short option: the loss has no limit"])
+        if opt:
+            x = expiry_of(ts, today)
+            if x:
+                n = (x - today).days
+                row["expiry"], row["days"] = str(x), n
+                if n <= 1:
+                    w.append(["expiry", 3 if n <= 0 else 2, "expires today" if n <= 0 else "expires tomorrow"])
+        if p.get("product") == "MIS" and dt.time(15, 5) <= now.time() <= dt.time(15, 30):
+            w.append(["mis", 3, "intraday position still open, Zerodha squares it off soon"])
+    rows.sort(key=lambda r: (r["qty"] == 0, -abs(r["value"])))
+    rej = [o for o in orders if o.get("status") == "REJECTED"]
+    by: dict = {}
+    for o in rej:
+        k = (o["tradingsymbol"], o["transaction_type"], (o.get("status_message") or "")[:140])
+        g = by.setdefault(k, {"ts": k[0], "side": k[1], "why": k[2], "n": 0, "last": ""})
+        g["n"] += 1
+        g["last"] = max(g["last"], str(o.get("order_timestamp") or "")[11:16])
+    for g in by.values():
+        if g["n"] >= 3:
+            warns.append([f"rej|{g['ts']}|{g['side']}", 3, f"{g['ts']} {g['side']} rejected {g['n']} times — a bot may be repeating it"])
+    done = [{"time": str(o.get("order_timestamp") or "")[11:16], "ts": o["tradingsymbol"], "side": o["transaction_type"],
+             "qty": int(o.get("filled_quantity") or o.get("quantity") or 0), "price": float(o.get("average_price") or o.get("price") or 0),
+             "status": o.get("status"), "tag": o.get("tag") or ""} for o in orders if o.get("status") != "REJECTED"]
+    done.sort(key=lambda o: o["time"], reverse=True)
+    return {"rows": rows, "warns": warns, "orders": done[:60], "rejected": sorted(by.values(), key=lambda g: g["last"], reverse=True),
+            "n_rejected": len(rej), "funds": funds, "pnl": round(sum(r["pnl"] for r in rows), 2),
+            "at": now.strftime("%H:%M:%S")}
+
+
+# ───────────────────────── bots ─────────────────────────
+
+def bot_list(now: dt.datetime) -> list:
+    e = read_env(ROOT / ".env")
+    pe = {**read_env(PULSE / ".env"), **read_env(PULSE / ".env.local")}
+    on = lambda k: e.get(k, "0") == "1"                                                             # noqa: E731
+    stopped = e.get("OITR_MAX_ORDERS") == "0"
+    oi_state = "off" if not on("OITR_AUTO_TRADE") else "stopped" if stopped else "on"
+    entry = "candle + 3-min OI" if e.get("OITR_ENTRY") == "candle" else "15-min OI"
+    L = [("oi", "OI bot", f"NIFTY and SENSEX, {entry} entry", ROOT / "oi_trend.log", 3, oi_state),
+         ("pulse", "NIFTY Pulse", "NIFTY 5-min pullbacks", PULSE / "pulse_bot.log", 8,
+          "on" if pe.get("PULSE_MODE") == "live" and pe.get("PULSE_CONFIRM_LIVE") == "1" else "off"),
+         ("ios", "Index bot", "Market structure and OI", IOS / "index_bot.log", 8, "on" if on("IOS_AUTO_TRADE") else "off"),
+         ("chart", "Chart bot", "3-min candles", ROOT / "chart_bot.log", 3,
+          "on" if on("KITE_AUTO_TRADE") and e.get("CHART_AUTO_TRADE", "1") == "1" else "off"),
+         ("oimon", "OI monitor", "All F&O stocks", ROOT / "oi_monitor.log", 12, "on" if on("OI_AUTO_TRADE") else "off"),
+         ("gamma", "Gamma bot", "Expiry day only", ROOT / "gamma_trap.log", 0, "none"),
+         ("agent", "Agent flow", "OI and momentum alerts", ROOT / "agent_flow.log", 12, "none"),
+         ("cpr", "CPR + ADX", "25 stocks, until 14:30", ROOT / "cpr_adx.log", 0, "none"),
+         ("hammer", "Hammer scan", "Nifty 500 stocks", ROOT / "hammer_aroon.log", 15, "none")]
+    out = []
+    for bid, name, what, log, limit, orders in L:
+        age = (time.time() - log.stat().st_mtime) / 60 if log.exists() else None
+        if age is None:
+            state = "missing"
+        elif not market_open(now) or now.time() < dt.time(9, 15 + 15):
+            state = "ok" if limit and age <= limit else "idle"
+        else:
+            state = "ok" if limit == 0 or age <= limit else "late"
+        out.append({"id": bid, "name": name, "what": what, "state": state, "orders": orders,
+                    "age": None if age is None else round(age, 1)})
+    return out
+
+
+def stop_all() -> list:
+    """No bot buys anything new. The OI bot keeps managing and selling what it holds (OITR_MAX_ORDERS=0)."""
+    did, e, ch = [], read_env(ROOT / ".env"), {}
+    if e.get("OITR_AUTO_TRADE") == "1" and e.get("OITR_MAX_ORDERS") != "0":
+        ch["OITR_MAX_ORDERS"] = "0"
+        did.append("OI bot: no new buys, exits still work")
+    for k, n in (("KITE_AUTO_TRADE", "Chart bot"), ("CHART_AUTO_TRADE", "Chart bot"), ("OI_AUTO_TRADE", "OI monitor"),
+                 ("IOS_AUTO_TRADE", "Index bot"), ("KITE2_AUTO_TRADE", "Second account")):
+        if e.get(k) == "1":
+            ch[k] = "0"
+            # chart_bot reads .env only when it starts
+            did.append(f"{n}: orders off" + (" from its next start" if n in ("Chart bot", "Second account") else ""))
+    if ch:
+        write_env(ROOT / ".env", ch)
+    pl = PULSE / ".env.local"
+    if read_env(pl).get("PULSE_MODE") == "live":
+        write_env(pl, {"PULSE_MODE": "paper", "PULSE_CONFIRM_LIVE": "0"})
+        did.append("NIFTY Pulse: orders off from its next start")
+    return did or ["Nothing was on"]
+
+
+def resume_oi() -> list:
+    e = read_env(ROOT / ".env")
+    if e.get("OITR_MAX_ORDERS") == "0":
+        write_env(ROOT / ".env", {"OITR_MAX_ORDERS": None})
+        return ["OI bot: new buys are on again"]
+    return ["OI bot was not stopped"]
+
+
+# ───────────────────────── hub ─────────────────────────
+
+class Hub:
+    def __init__(self):
+        self.clients: set = set()
+        self.last: dict = {}
+        self.kite = Kite()
+        self.log = OiLog(ROOT / "oi_trend.log")
+        self.px: dict = {}
+        self.day_info: dict = {}
+        self.peaks: dict = {}
+        self.anchor: dict = {}
+        self.fired: dict = {}
+        self.alerts: list = []
+        self.hist: dict = {}
+        self.day = ""
+        self.fail: list = []
+        self.wake = asyncio.Event()
+
+    async def nap(self, sec: float) -> None:
+        """Sleep, but wake at once when an app connects."""
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self.wake.wait(), sec)
+
+    def join(self, ws) -> None:
+        self.clients.add(ws)
+        self.wake.set()
+        self.wake = asyncio.Event()
+
+    async def send(self, t: str, d) -> None:
+        self.last[t] = d
+        msg = json.dumps({"t": t, "d": d}, ensure_ascii=False)
+        for ws in list(self.clients):
+            try:
+                await asyncio.wait_for(ws.send_text(msg), 5)
+            except Exception:
+                self.clients.discard(ws)
+
+    async def alert(self, key: str, sev: int, title: str, text: str, gap: int = 1800) -> None:
+        """One alert per key every `gap` seconds."""
+        if time.time() - self.fired.get(key, 0) < gap:
+            return
+        self.fired[key] = time.time()
+        a = {"id": secrets.token_hex(4), "time": now_ist().strftime("%H:%M"), "sev": sev, "title": title, "text": text}
+        self.alerts = (self.alerts + [a])[-200:]
+        await self.send("alert", a)
+        self.last.pop("alert", None)
+
+    def new_day(self) -> None:
+        d = str(now_ist().date())
+        if d != self.day:
+            self.day, self.alerts, self.fired, self.peaks, self.anchor, self.hist = d, [], {}, {}, {}, {}
+
+    # —— loops ——
+    async def ticks(self) -> None:
+        r = aioredis.Redis(decode_responses=True, socket_connect_timeout=2, socket_timeout=2)
+        prev = None
+        while True:
+            await asyncio.sleep(1)
+            if not self.clients:
+                continue
+            try:
+                raw = await r.mget([f"tick:{v[0]}" for v in INDEX.values()] + ["ticker:status"])
+                for n, x in zip(INDEX, raw):
+                    if x:
+                        self.px[n] = float(json.loads(x)["ltp"])
+                st = json.loads(raw[-1]) if raw[-1] else {}
+                live = bool(st) and (dt.datetime.now(IST) - dt.datetime.fromisoformat(st["last_ping"])).total_seconds() < 90
+            except Exception:
+                live = False
+            t = now_ist()
+            d = {"px": {n: dict(self.day_info.get(n, {}), ltp=self.px.get(n) or self.day_info.get(n, {}).get("ltp"))
+                        for n in (*INDEX, "VIX")},
+                 "feed": live, "open": market_open(t), "now": t.strftime("%H:%M:%S"), "min": t.strftime("%Y-%m-%dT%H:%M")}
+            if d != prev:
+                await self.send("tick", d)
+                prev = d
+
+    async def quotes(self) -> None:
+        while True:
+            if self.clients:
+                try:
+                    q = await asyncio.to_thread(self.kite.get, "/quote/ohlc", [("i", v[1]) for v in INDEX.values()] + [("i", VIX)])
+                    for n, k in [(n, v[1]) for n, v in INDEX.items()] + [("VIX", VIX)]:
+                        if k in q:
+                            o = q[k]["ohlc"]
+                            self.day_info[n] = {"ltp": q[k]["last_price"], "prev": o["close"], "open": o["open"],
+                                                "high": o["high"], "low": o["low"]}
+                    self.last.pop("kite_err", None)
+                except Exception as ex:
+                    await self.send("kite_err", str(ex)[:160])
+            await self.nap(15 if market_open() else 60)
+
+    async def oi(self) -> None:
+        sig = None
+        while True:
+            self.new_day()
+            try:
+                day = last_day()
+                new = await asyncio.to_thread(self.log.poll, day)
+                if self.clients:
+                    for f in new[-5:]:
+                        if f["kind"] == "skip" or not market_open() or day != self.day or not self.recent(f["time"]):
+                            continue
+                        bought = "✓ BUY" in f.get("status", "")
+                        if f["kind"] == "signal":
+                            await self.alert(f"sig|{f['time']}|{f['title']}", 2 if bought else 1,
+                                             ("Bought " if bought else "Signal, not bought: ") + f["title"],
+                                             f"₹{f['prem']:g} · " + (f.get("status") or f["text"]))
+                        else:
+                            await self.alert(f"exit|{f['time']}|{f['title']}", 2, f["title"], f["text"])
+                rows = {n: oi_rows(day, n) for n in ("NIFTY", "SENSEX")}
+                s = (day, *(len(v) for v in rows.values()), len(self.log.feed), json.dumps(self.log.feed[-1:]))
+                if s != sig:
+                    sig = s
+                    await self.send("oi", {"day": day, "today": day == self.day, "rows": rows, "levels": self.log.levels,
+                                           "walls": self.log.walls, "bias": self.log.bias})
+                    await self.send("feed", self.log.feed[-150:])
+            except Exception as ex:
+                print("oi loop:", repr(ex), flush=True)
+            await asyncio.sleep(2)
+
+    @staticmethod
+    def recent(hm: str) -> bool:
+        t = now_ist()
+        with contextlib.suppress(ValueError):
+            return abs(t.hour * 60 + t.minute - int(hm[:2]) * 60 - int(hm[3:])) <= 3
+        return False
+
+    def anchors(self) -> dict:
+        """The nearest level on each side, held until the index closes in on a better one or breaks it."""
+        if self.log.day != self.day:
+            return {}
+        for n, lv in self.log.levels.items():
+            s, a = self.px.get(n), self.anchor.setdefault(n, {})
+            if not s:
+                continue
+            dn = [x for x in lv if x[0] < s]
+            up = [x for x in lv if x[0] > s]
+            if dn and (not a.get("below") or max(dn)[0] > a["below"][0]):
+                a["below"] = max(dn)
+            if up and (not a.get("above") or min(up)[0] < a["above"][0]):
+                a["above"] = min(up)
+        return self.anchor
+
+    async def positions(self) -> None:
+        gtts, funds, n = [], None, 0
+        while True:
+            if self.clients:
+                try:
+                    net = (await asyncio.to_thread(self.kite.get, "/portfolio/positions"))["net"]
+                    orders = await asyncio.to_thread(self.kite.get, "/orders")
+                    if n % 5 == 0:
+                        gtts = await asyncio.to_thread(self.kite.get, "/gtt/triggers")
+                        funds = float((await asyncio.to_thread(self.kite.get, "/user/margins/equity"))["net"])
+                    n += 1
+                    d = build_positions(net, orders or [], gtts or [], funds, self.peaks, self.anchors(), self.px, now_ist())
+                    await self.send("pos", d)
+                    if market_open():
+                        for row in d["rows"]:
+                            for k, sev, txt in row["warn"]:
+                                await self.alert(f"{k}|{row['ts']}|{txt if k == 'level' else ''}", sev, row["ts"], txt,
+                                                 900 if k == "no_stop" else 3600)
+                        for k, sev, txt in d["warns"]:
+                            await self.alert(k, sev, "Rejected orders", txt)
+                except Exception as ex:
+                    await self.send("pos_err", str(ex)[:160])
+                else:
+                    self.last.pop("pos_err", None)
+            await self.nap(4 if market_open() else 30)
+
+    async def bots(self) -> None:
+        while True:
+            if self.clients:
+                try:
+                    b = bot_list(now_ist())
+                    await self.send("bots", b)
+                    for x in b:
+                        if x["state"] == "late":
+                            await self.alert(f"late|{x['id']}", 2, f"{x['name']} may have stopped",
+                                             f"no log line for {x['age']:.0f} minutes")
+                except Exception as ex:
+                    print("bots loop:", repr(ex), flush=True)
+            await self.nap(10)
+
+    async def candles(self, sym: str) -> dict:
+        t, rows = self.hist.get(sym, (0, []))
+        if time.time() - t > (120 if market_open() else 900):
+            n = now_ist()
+            data = await asyncio.to_thread(self.kite.get, f"/instruments/historical/{INDEX[sym][0]}/minute", {
+                "from": f"{n.date() - dt.timedelta(days=6)} 09:15:00", "to": n.strftime("%Y-%m-%d %H:%M:%S")})
+            rows = [[int(dt.datetime.fromisoformat(c[0][:19]).replace(tzinfo=dt.timezone.utc).timestamp()), *c[1:5]]
+                    for c in data["candles"]][-1500:]
+            self.hist[sym] = (time.time(), rows)
+        return {"sym": sym, "rows": rows}
+
+
+HUB = Hub()
+
+
+def key() -> str:
+    if not KEY_FILE.exists():
+        KEY_FILE.touch(mode=0o600)
+        KEY_FILE.write_text(secrets.token_urlsafe(32))
+    return KEY_FILE.read_text().strip()
+
+
+async def ws_app(ws: WebSocket) -> None:
+    await ws.accept()
+    HUB.fail = [t for t in HUB.fail if time.time() - t < 60]
+    try:
+        first = json.loads(await asyncio.wait_for(ws.receive_text(), 10))
+        good = len(HUB.fail) < 10 and hmac.compare_digest(str(first.get("key", "")).encode(), key().encode())
+    except Exception:
+        good = False
+    if not good:
+        HUB.fail.append(time.time())
+        with contextlib.suppress(Exception):
+            await ws.send_text(json.dumps({"t": "denied", "d": "wrong key"}))
+            await ws.close(4401)
+        return
+    await ws.send_text(json.dumps({"t": "hello", "d": {"version": VERSION, "alerts": HUB.alerts}}, ensure_ascii=False))
+    for t, d in list(HUB.last.items()):
+        await ws.send_text(json.dumps({"t": t, "d": d}, ensure_ascii=False))
+    HUB.join(ws)
+    try:
+        while True:
+            m = json.loads(await ws.receive_text())
+            op, res = m.get("op"), None
+            try:
+                if op == "candles" and m.get("sym") in INDEX:
+                    res = {"t": "candles", "d": await HUB.candles(m["sym"])}
+                elif op == "stop_all":
+                    did = await asyncio.to_thread(stop_all)
+                    print(now_ist(), "STOP ALL:", did, flush=True)
+                    res = {"t": "did", "d": did}
+                elif op == "resume_oi" and m.get("confirm") == "RESUME":
+                    did = await asyncio.to_thread(resume_oi)
+                    print(now_ist(), "RESUME:", did, flush=True)
+                    res = {"t": "did", "d": did}
+                elif op == "ping":
+                    res = {"t": "pong", "d": 0}
+            except Exception as ex:
+                res = {"t": "op_err", "d": {"op": op, "why": str(ex)[:200]}}
+            if res:
+                await ws.send_text(json.dumps(res, ensure_ascii=False))
+            if op in ("stop_all", "resume_oi"):
+                await HUB.send("bots", bot_list(now_ist()))
+    except (WebSocketDisconnect, RuntimeError, ValueError):
+        pass
+    finally:
+        HUB.clients.discard(ws)
+
+
+async def health(_):
+    return JSONResponse({"app": "marketpulse-terminal", "version": VERSION})
+
+
+@contextlib.asynccontextmanager
+async def life(_):
+    key()
+    tasks = [asyncio.create_task(f()) for f in (HUB.ticks, HUB.quotes, HUB.oi, HUB.positions, HUB.bots)]
+    yield
+    for t in tasks:
+        t.cancel()
+
+
+app = Starlette(routes=[Route("/health", health), WebSocketRoute("/ws", ws_app)], lifespan=life)
+
+if __name__ == "__main__":
+    import uvicorn
+    host = os.environ.get("MPT_HOST", "127.0.0.1")
+    if host in ("0.0.0.0", "::"):
+        raise SystemExit("refusing to listen on every address — set MPT_HOST to the Tailscale address")
+    uvicorn.run(app, host=host, port=int(os.environ.get("MPT_PORT", "8765")), log_level="warning", ws_max_size=65536)

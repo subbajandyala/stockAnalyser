@@ -1,0 +1,22 @@
+{
+  "name": "marketpulse-terminal",
+  "productName": "MarketPulse Terminal",
+  "version": "1.0.0",
+  "description": "Live market desk for the MarketPulse bots",
+  "author": "MarketPulse",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win --x64 --publish never",
+    "test": "node test/e2e.js"
+  },
+  "dependencies": { "lightweight-charts": "4.2.3" },
+  "devDependencies": { "electron": "^45.8.3", "electron-builder": "^26.0.0", "playwright": "^1.50.0", "ws": "^8.18.0" },
+  "build": {
+    "appId": "in.marketpulse.terminal",
+    "files": ["main.js", "preload.js", "ui/**", "icon.png", "node_modules/lightweight-charts/dist/lightweight-charts.standalone.production.js"],
+    "win": { "target": ["nsis"], "icon": "icon.png", "artifactName": "MarketPulse-Terminal-Setup-${version}.${ext}" },
+    "nsis": { "oneClick": false, "perMachine": false, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true }
+  }
+}

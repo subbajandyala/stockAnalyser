@@ -1,0 +1,221 @@
+'use strict';
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, ...kids) => { const n = document.createElement(tag); if (cls) n.className = cls; n.append(...kids.filter((k) => k != null && k !== false)); return n; };
+const fill = (n, ...kids) => { n.replaceChildren(...kids.filter(Boolean)); return n; };
+const num = (v, d = 0) => v == null || isNaN(v) ? '–' : Number(v).toLocaleString('en-IN', { minimumFractionDigits: d, maximumFractionDigits: d });
+const rs = (v, d = 0) => v == null ? '–' : (v < 0 ? '−₹' : '₹') + num(Math.abs(v), d);
+const sgn = (v, f) => (v > 0 ? '+' : v < 0 ? '−' : '') + f(Math.abs(v));
+const lakh = (v) => sgn(v / 1e5, (a) => a.toFixed(2)) + ' L';
+const tone = (v) => v > 0 ? 'up' : v < 0 ? 'dn' : 'mut';
+
+const S = { page: 'desk', sym: 'SENSEX', tf: 5, oisym: 'SENSEX', cfg: {}, tick: null, oi: null, feed: [], pos: null, bots: [], alerts: [], candles: {}, err: {}, conn: 'off', demo: false };
+let link = null, retry = null, retryMs = 1000, askedStop = false;
+
+// ── navigation ──
+const PAGES = [['desk', 'Live desk'], ['pos', 'Positions'], ['oi', 'OI live'], ['bots', 'Bots'], ['set', 'Settings']];
+function go(p) { S.page = p; document.querySelectorAll('.page').forEach((x) => x.classList.toggle('on', x.id === 'p-' + p)); nav(); render(); }
+function nav() {
+  const n = S.pos ? S.pos.rows.filter((r) => r.warn.some((w) => w[1] >= 3)).length : 0;
+  fill($('nav'), ...PAGES.map(([id, name]) => { const b = el('button', S.page === id ? 'on' : '', name); if (id === 'pos' && n) b.append(el('span', 'badge', String(n))); b.onclick = () => go(id); return b; }));
+}
+const seg = (node, list, cur, set) => fill(node, ...list.map(([v, t]) => { const b = el('button', v === cur ? 'on' : '', t); b.onclick = () => set(v); return b; }));
+
+// ── connection ──
+function setConn(c, text) { S.conn = c; const n = $('conn'); n.className = 'conn ' + (c === 'ok' ? 'ok' : c === 'demo' ? 'demo' : c === 'off' ? '' : 'bad'); n.lastChild.textContent = text; }
+function disconnect() { clearTimeout(retry); if (link) { const l = link; link = null; l.close(); } }
+function connect() {
+  disconnect(); S.demo = false;
+  const { host, key } = S.cfg;
+  if (!host || !key) { setConn('off', 'Not connected'); go('set'); return; }
+  setConn('wait', 'Connecting');
+  let ws; try { ws = new WebSocket(`ws://${host.includes(':') ? host : host + ':8765'}/ws`); } catch { setConn('bad', 'Address is not valid'); return; }
+  let denied = false, beat;
+  const me = link = { send: (m) => { if (ws.readyState === 1) { ws.send(JSON.stringify(m)); return true; } return false; }, close: () => { clearInterval(beat); ws.close(); } };
+  let seen = Date.now();
+  ws.onopen = () => { ws.send(JSON.stringify({ key })); beat = setInterval(() => { me.send({ op: 'ping' }); if (Date.now() - seen > 25000) ws.close(); }, 8000); };
+  ws.onmessage = (e) => { if (link !== me) return; seen = Date.now(); const m = JSON.parse(e.data); if (m.t === 'denied') { denied = true; return; } if (m.t === 'hello') { retryMs = 1000; setConn('ok', 'Live'); } on(m.t, m.d); };
+  ws.onclose = () => {
+    clearInterval(beat); if (link !== me) return; link = null;
+    if (askedStop) { askedStop = false; tell('Stop was not confirmed', 'The connection dropped. Check the Bots page after it reconnects, or stop the bots another way.'); }
+    if (denied) { setConn('bad', 'Wrong key'); go('set'); return; }
+    setConn('bad', 'No connection, trying again'); banner(); retry = setTimeout(connect, retryMs); retryMs = Math.min(retryMs * 2, 15000);
+  };
+}
+function demo() { disconnect(); Object.assign(S, { demo: true, alerts: [], candles: {}, err: {} }); setConn('demo', 'Demo, made-up numbers'); link = { send: () => {}, close: () => {} }; const l = startDemo(on); link = l; askCandles(); go('desk'); }
+
+// ── messages ──
+function on(t, d) {
+  if (t === 'hello') { S.alerts = d.alerts || []; S.err = {}; askCandles(); renderAlerts(); }
+  else if (t === 'tick') { S.tick = d; header(); liveBar(); if (S.page === 'desk') dirPanel(); }
+  else if (t === 'oi') { S.oi = d; if (S.page === 'oi') oiPage(); if (S.page === 'desk') { dirPanel(); levelLines(); } }
+  else if (t === 'feed') { S.feed = d; if (S.page === 'bots') botsPage(); }
+  else if (t === 'pos') { S.pos = d; delete S.err.pos; nav(); if (S.page === 'pos') posPage(); if (S.page === 'desk') attn(); banner(); }
+  else if (t === 'pos_err') { S.err.pos = d; banner(); }
+  else if (t === 'kite_err') { S.err.kite = d; banner(); }
+  else if (t === 'bots') { S.bots = d; if (S.page === 'bots') botsPage(); stopBtn(); }
+  else if (t === 'candles') { S.candles[d.sym] = d.rows; if (S.page === 'desk' && d.sym === S.sym) drawChart(true); }
+  else if (t === 'alert') { S.alerts.push(d); S.alerts = S.alerts.slice(-200); renderAlerts(); ring(d); }
+  else if (t === 'did') { askedStop = false; tell('Done', ...d); }
+  else if (t === 'op_err') { if (d.op === 'candles') { $('chartnote').textContent = 'Chart history not available: ' + d.why; } else { askedStop = false; tell('That did not work', d.why, 'Nothing was confirmed. Check the Bots page.'); } }
+}
+function banner() {
+  const b = $('banner'), m = [];
+  if (!S.demo && S.conn === 'bad' && S.tick) m.push('No connection. The numbers on screen are old.');
+  else {
+    if (S.err.pos) m.push('Positions are not updating: ' + S.err.pos);
+    if (S.tick && S.tick.open && !S.tick.feed) m.push('The live price feed has stopped. Prices may be up to 15 seconds old.');
+  }
+  b.hidden = !m.length; b.textContent = m.join('  ·  ');
+}
+
+// ── alerts ──
+let audio;
+function ring(a) {
+  desk.notify({ title: a.title, body: a.text, sev: a.sev });
+  if (S.cfg.sound === false || a.sev < 2) return;
+  try {
+    audio = audio || new AudioContext();
+    (a.sev >= 3 ? [880, 660, 880] : [660]).forEach((f, i) => {
+      const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * 0.17;
+      o.frequency.value = f; g.gain.setValueAtTime(0.13, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.15); o.connect(g).connect(audio.destination); o.start(t); o.stop(t + 0.16);
+    });
+  } catch { /* no sound device */ }
+}
+function renderAlerts() {
+  fill($('alerts'), ...(S.alerts.length ? S.alerts.slice().reverse().map((a) => el('div', 'item', el('time', '', a.time), el('div', '', el('b', a.sev >= 3 ? 'dn' : a.sev === 2 ? 'warn' : '', a.title), el('p', '', a.text)))) : [el('div', 'empty', 'No alerts yet today.')]));
+}
+
+// ── header ──
+function header() {
+  const t = S.tick; $('clock').textContent = t.now;
+  fill($('quotes'), ...[['NIFTY', 1], ['SENSEX', 1], ['BANKNIFTY', 1], ['VIX', 2]].map(([n, d]) => {
+    const q = t.px[n] || {}, c = q.ltp && q.prev ? q.ltp - q.prev : null;
+    return el('div', 'q', el('span', '', n === 'BANKNIFTY' ? 'BANK' : n), el('b', '', num(q.ltp, d)), c == null ? null : el('em', n === 'VIX' ? 'mut' : tone(c), sgn(c, (v) => num(v, n === 'VIX' ? 2 : 0)), el('small', '', ` ${sgn(c / q.prev * 100, (v) => v.toFixed(2))}%`)));
+  }));
+  banner();
+}
+
+// ── chart ──
+const LC = LightweightCharts, theme = { layout: { background: { color: '#14191f' }, textColor: '#8d98a6', fontFamily: '"Segoe UI",sans-serif' }, grid: { vertLines: { color: '#1b2129' }, horzLines: { color: '#1b2129' } }, rightPriceScale: { borderColor: '#252c35' }, timeScale: { borderColor: '#252c35', timeVisible: true, secondsVisible: false, rightOffset: 4 }, crosshair: { mode: 0 }, autoSize: true };
+let chart, ser, lines = [], lineSig = '', bars = [];
+function askCandles() { if (link) link.send({ op: 'candles', sym: S.sym }); }
+function agg(rows, tf) { const out = []; for (const [t, o, h, l, c] of rows) { const k = t - t % (tf * 60), b = out[out.length - 1]; if (b && b.time === k) { b.high = Math.max(b.high, h); b.low = Math.min(b.low, l); b.close = c; } else out.push({ time: k, open: o, high: h, low: l, close: c }); } return out; }
+function drawChart(fit) {
+  if (!chart) { chart = LC.createChart($('chart'), theme); ser = chart.addCandlestickSeries({ upColor: '#35b57c', downColor: '#e5605a', wickUpColor: '#35b57c', wickDownColor: '#e5605a', borderVisible: false, priceFormat: { type: 'price', precision: 1, minMove: 0.1 } }); }
+  const rows = S.candles[S.sym]; bars = rows ? agg(rows, S.tf) : []; ser.setData(bars);
+  if (fit && bars.length) chart.timeScale().setVisibleLogicalRange({ from: bars.length - 95, to: bars.length + 5 });
+  lineSig = ''; levelLines(); $('chartnote').textContent = rows ? '' : 'Loading chart';
+}
+function liveBar() {
+  const t = S.tick, rows = S.candles[S.sym], p = t.px[S.sym] && t.px[S.sym].ltp; if (!t.open || !rows || !p) return;
+  const m = Date.parse(t.min + ':00Z') / 1000, last = rows[rows.length - 1];
+  if (last && last[0] === m) { last[2] = Math.max(last[2], p); last[3] = Math.min(last[3], p); last[4] = p; } else if (!last || m > last[0]) rows.push([m, p, p, p, p]);
+  if (S.page !== 'desk' || !ser) return;
+  const b = agg(rows.slice(-S.tf - 1), S.tf).pop(), k = m - m % (S.tf * 60), all = agg(rows.filter((r) => r[0] >= k), S.tf)[0] || b; ser.update(all); levelLines();
+}
+function levelLines() {
+  if (!ser) return;
+  const lv = (S.oi && S.oi.levels[S.sym]) || [], p = S.tick && S.tick.px[S.sym] ? S.tick.px[S.sym].ltp : 0;
+  const pick = [...lv.filter((x) => x[0] <= p).sort((a, b) => b[0] - a[0]).slice(0, 2), ...lv.filter((x) => x[0] > p).sort((a, b) => a[0] - b[0]).slice(0, 2)];
+  const sig = S.sym + JSON.stringify(pick); if (sig === lineSig) return; lineSig = sig;
+  lines.forEach((l) => ser.removePriceLine(l)); lines = pick.map(([v, n]) => ser.createPriceLine({ price: v, color: v > p ? '#a65b57' : '#3f8a68', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: n }));
+}
+
+// ── live desk panels ──
+function attn() {
+  const n = $('attn'), d = S.pos; if (!d) { fill(n, el('h2', '', 'My positions'), el('div', 'empty', S.err.pos ? 'Not available: ' + S.err.pos : 'Waiting for Kite.')); return; }
+  const open = d.rows.filter((r) => r.qty);
+  fill(n, el('h2', '', 'My positions'), ...(open.length ? open.slice(0, 4).map((r) => el('div', 'attn-row', el('div', '', el('b', '', r.ts), el('span', 'n ' + tone(r.pnl), sgn(r.pnl, (v) => '₹' + num(v)))),
+    el('div', r.warn.length ? (r.warn.some((w) => w[1] >= 3) ? 'dn' : 'warn') : 'mut', r.warn.length ? r.warn.map((w) => w[2]).join(', ') : `stop at ₹${num(r.stop, 1)}`))) : [el('div', 'empty', 'No open positions.')]));
+}
+function delta(rows, win) {
+  const a = rows[rows.length - 1]; if (!a) return null; const m = (r) => +r[0].slice(0, 2) * 60 + +r[0].slice(3); let b;
+  for (let i = rows.length - 2; i >= 0; i--) if (m(a) - m(rows[i]) >= win) { b = rows[i]; break; }
+  if (!b || m(a) - m(b) > win + 2) return null;
+  const bear = a[2] - b[2], bull = a[3] - b[3], need = (a[7] + a[8]) * 0.005 * win / 15;                   // the OI bot's own rule
+  return { bull, bear, say: bull - bear >= need && (bear <= 0 || bull >= 2 * bear) ? 'Bullish' : bear - bull >= need && (bull <= 0 || bear >= 2 * bull) ? 'Bearish' : 'Not clear' };
+}
+const sayTone = (s) => /^bull/i.test(s) ? 'up' : /^bear/i.test(s) ? 'dn' : 'mut';
+const cap = (s) => s ? s[0] + s.slice(1).toLowerCase() : '–';
+function dirPanel() {
+  const n = $('oidir'), o = S.oi; if (!o) { fill(n, el('h2', '', 'OI direction'), el('div', 'empty', 'Waiting for the OI bot.')); return; }
+  const g = el('div', 'dir', el('span'), el('span', '', 'NIFTY'), el('span', '', 'SENSEX'));
+  const row = (name, f) => { g.append(el('span', '', name), ...['NIFTY', 'SENSEX'].map((s) => { const v = f(s, o.rows[s] || []); return el('b', sayTone(v), v); })); };
+  row('3 min', (s, r) => (delta(r, 3) || { say: '–' }).say); row('15 min', (s, r) => (delta(r, 15) || { say: '–' }).say); row('Day', (s) => cap((o.bias[s] || {}).bias)); row('Walls', (s) => o.walls[s] ? `${num(o.walls[s][1])} – ${num(o.walls[s][0])}` : '–');
+  fill(n, el('h2', '', o.today ? 'OI direction' : `OI direction, last market day (${o.day})`), g);
+}
+
+// ── positions ──
+const table = (heads, rows) => { const t = el('table', '', el('thead', '', el('tr', '', ...heads.map(([h, c]) => el('th', c || '', h))))); t.append(el('tbody', '', ...rows)); return t; };
+const stat = (name, val, cls, sub) => el('div', 'stat', el('span', '', name), el('b', cls || '', val), sub ? el('small', '', sub) : null);
+function posPage() {
+  const p = $('p-pos'), d = S.pos, y = p.scrollTop; if (!d) { fill(p, el('h1', '', 'Positions'), el('div', 'empty', S.err.pos ? 'Not available: ' + S.err.pos : 'Waiting for Kite.')); return; }
+  const open = d.rows.filter((r) => r.qty), nos = open.filter((r) => r.warn.some((w) => w[0] === 'no_stop')).length;
+  fill(p, el('div', 'head', el('h1', '', 'Positions'), el('span', 'note', 'Updated ' + d.at)),
+    el('div', 'stats', stat('Profit or loss', sgn(d.pnl, (v) => '₹' + num(v)), tone(d.pnl), 'before charges'), stat('Free funds', rs(d.funds)), stat('Without a stop', String(nos), nos ? 'dn' : ''), stat('Rejected orders today', String(d.n_rejected), d.n_rejected ? 'warn' : '')),
+    el('div', 'panel', table([['Position'], ['Qty', 'n'], ['Buy price', 'n'], ['Now', 'n'], ['Profit or loss', 'n'], ['Stop', 'n'], ['Needs attention']], d.rows.length ? d.rows.map((r) => el('tr', r.qty ? '' : 'closed',
+      el('td', '', el('b', '', r.ts), el('div', 'mut', r.qty ? `${r.product}${r.days != null ? ` · ${r.days <= 0 ? 'expires today' : r.days === 1 ? '1 day left' : r.days + ' days left'}` : ''}` : 'closed')), el('td', 'n', num(r.qty)), el('td', 'n', r.avg ? num(r.avg, 2) : '–'), el('td', 'n', num(r.ltp, 2)), el('td', 'n ' + tone(r.pnl), sgn(r.pnl, (v) => num(v))), el('td', 'n', r.stop ? num(r.stop, 2) : '–'),
+      el('td', '', ...(r.warn.map((w) => el('div', w[1] >= 3 ? 'dn' : 'warn', cap1(w[2]))))))) : [el('tr', '', el('td', 'empty', 'No positions today.'))])),
+    d.rejected.length ? el('div', 'panel', el('h2', '', 'Rejected orders'), table([['Last'], ['Order'], ['Times', 'n'], ['Reason from Zerodha']], d.rejected.map((g) => el('tr', '', el('td', '', g.last), el('td', '', `${g.side} ${g.ts}`), el('td', 'n ' + (g.n >= 3 ? 'dn' : ''), String(g.n)), el('td', 'mut', g.why || 'no reason given'))))) : null,
+    el('div', 'panel', el('h2', '', 'Orders today'), d.orders.length ? table([['Time'], ['Order'], ['Qty', 'n'], ['Price', 'n'], ['Status'], ['Placed by']], d.orders.map((o) => el('tr', '', el('td', '', o.time), el('td', '', el('span', o.side === 'BUY' ? 'up' : 'dn', o.side), ' ' + o.ts), el('td', 'n', num(o.qty)), el('td', 'n', num(o.price, 2)), el('td', '', cap(o.status)), el('td', 'mut', { oitrend: 'OI bot', niftypulse: 'NIFTY Pulse', oimon: 'OI monitor' }[o.tag] || (o.tag || 'You'))))) : el('div', 'empty', 'No orders today.')));
+  p.scrollTop = y;
+}
+const cap1 = (s) => s[0].toUpperCase() + s.slice(1);
+
+// ── OI page ──
+let oic, bull, bear, spc, spl;
+function oiPage() {
+  const o = S.oi, s = S.oisym; seg($('oisyms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY']], s, (v) => { S.oisym = v; oiPage(); }); if (!o) { $('oinote').textContent = 'Waiting for the OI bot'; return; }
+  const rows = o.rows[s] || [], a = rows[rows.length - 1], d3 = delta(rows, 3), d15 = delta(rows, 15), w = o.walls[s], b = o.bias[s];
+  $('oinote').textContent = a ? `${o.today ? 'Last scan' : o.day + ', last scan'} ${a[0]}` : 'No scans yet today';
+  const sub = (d) => d ? `bullish ${lakh(d.bull)}, bearish ${lakh(d.bear)}` : 'needs more scans', say = (d) => d ? d.say : '–';
+  fill($('oistats'), stat('Last 3 minutes', say(d3), sayTone(say(d3)), sub(d3)), stat('Last 15 minutes', say(d15), sayTone(say(d15)), sub(d15)), stat('Whole day', cap(b && b.bias), sayTone(b && b.bias || ''), b ? `difference ${b.diff > 0 ? '+' : ''}${b.diff}%` : ''),
+    stat('Call wall above', w ? num(w[0]) : '–', '', w && a ? `${num(w[0] - a[1])} points away` : ''), stat('Put wall below', w ? num(w[1]) : '–', '', w && a ? `${num(a[1] - w[1])} points away` : ''));
+  if (!oic) {
+    const L = (c, color, dec) => c.addLineSeries({ color, lineWidth: 2, priceLineVisible: false, priceFormat: { type: 'price', precision: dec, minMove: 10 ** -dec } });
+    oic = LC.createChart($('oichart'), theme); bull = L(oic, '#35b57c', 2); bear = L(oic, '#e5605a', 2); spc = LC.createChart($('spotchart'), theme); spl = L(spc, '#5aa2e8', 1);
+    let lock = false; const tie = (x, y) => x.timeScale().subscribeVisibleLogicalRangeChange((r) => { if (r && !lock) { lock = true; y.timeScale().setVisibleLogicalRange(r); lock = false; } }); tie(oic, spc); tie(spc, oic);
+  }
+  $('spothead').textContent = s; const ser2 = (i, k) => rows.map((r) => ({ time: Date.parse(`${o.day}T${r[0]}:00Z`) / 1000, value: r[i] / k }));
+  const first = oiPage.sym !== s + o.day; oiPage.sym = s + o.day; bull.setData(ser2(3, 1e5)); bear.setData(ser2(2, 1e5)); spl.setData(ser2(1, 1)); if (first) { oic.timeScale().fitContent(); spc.timeScale().fitContent(); }
+}
+
+// ── bots ──
+const STATE = { ok: ['up', 'Running'], idle: ['mut', 'Waiting'], late: ['dn', 'May have stopped'], missing: ['dn', 'Not found'] }, ORD = { on: 'Real orders on', stopped: 'New buys stopped', off: 'Off', none: 'Alerts only' };
+function botsPage() {
+  const p = $('p-bots'), y = p.scrollTop, oi = S.bots.find((b) => b.id === 'oi'), act = oi && oi.orders === 'stopped' ? el('button', '', 'Allow new buys again') : null; if (act) act.onclick = askResume;
+  fill(p, el('div', 'head', el('h1', '', 'Bots'), act),
+    el('div', 'panel', S.bots.length ? table([['Bot'], ['State'], ['Last activity', 'n'], ['Orders']], S.bots.map((b) => el('tr', '', el('td', '', el('b', '', b.name), el('div', 'mut', b.what)), el('td', STATE[b.state][0], STATE[b.state][1]), el('td', 'n', b.age == null ? '–' : b.age < 1.5 ? 'just now' : b.age < 120 ? `${num(b.age)} min ago` : `${num(b.age / 60)} h ago`), el('td', '', el('span', 'pill ' + b.orders, ORD[b.orders]))))) : el('div', 'empty', 'Waiting for the droplet.')),
+    el('div', 'panel', el('h2', '', `What the OI bot decided${S.oi && !S.oi.today ? ` on ${S.oi.day}` : ' today'}`), S.feed.length ? table([['Time'], ['Decision'], ['Why']], S.feed.slice().reverse().map((f) => el('tr', f.kind === 'skip' ? 'closed' : '', el('td', '', f.time), el('td', '', el('b', '', f.title), f.prem ? el('div', 'mut', `at ₹${num(f.prem, 2)}`) : null), el('td', '', f.text, f.status ? el('div', /✓/.test(f.status) ? 'up' : 'warn', f.status) : null)))) : el('div', 'empty', 'No signals yet.')));
+  p.scrollTop = y;
+}
+function stopBtn() { const on = S.bots.filter((b) => b.orders === 'on').length, b = $('stop'); b.disabled = !!S.bots.length && !on; b.textContent = S.bots.length && !on ? 'No bot is buying' : 'Stop all buying'; }
+
+// ── dialogs ──
+function dialog(title, body, acts) { const d = $('dlg'); fill(d, el('h1', '', title), ...body.map((t) => el('p', '', t)), el('div', 'acts', ...acts.map(([t, cls, fn]) => { const b = el('button', cls, t); b.onclick = () => { d.close(); if (fn) fn(); }; return b; }))); if (!d.open) d.showModal(); }
+function tell(title, ...body) { dialog(title, body, [['Close', '']]); }
+function askStop() {
+  dialog('Stop all buying?', ['The OI bot stops buying at once. It keeps watching and selling what it already holds.', 'Chart bot and NIFTY Pulse only read this when they next start. The result will list what changed for each bot.', 'Your own trades are not touched.'],
+    [['Keep running', ''], ['Stop all buying', 'danger', () => { askedStop = true; if (!link || link.send({ op: 'stop_all' }) === false) { askedStop = false; tell('Not sent', 'There is no connection to the droplet, so the bots are still running.'); } }]]);
+}
+function askResume() { dialog('Allow new buys again?', ['The OI bot will place real buy orders from its next signal.'], [['Keep stopped', ''], ['Allow new buys', 'danger', () => link && link.send({ op: 'resume_oi', confirm: 'RESUME' })]]); }
+
+// ── settings ──
+function setPage() {
+  const p = $('p-set'); if (p.childElementCount) return;
+  const host = el('input'), key = el('input'), snd = el('input'), auto = el('input'), f = el('form'), save = el('button', '', 'Save and connect'), dm = el('button', '', 'Try the demo'); host.type = 'text'; key.type = 'password'; snd.type = auto.type = 'checkbox'; host.id = 'host'; key.id = 'key'; dm.type = 'button'; dm.id = 'demo';
+  host.value = S.cfg.host || ''; key.value = S.cfg.key || ''; snd.checked = S.cfg.sound !== false; auto.checked = !!S.cfg.autostart; host.placeholder = '100.x.y.z'; host.spellcheck = false;
+  f.append(el('label', '', el('span', '', 'Droplet address (from Tailscale)'), host), el('label', '', el('span', '', 'Terminal key'), key), el('div', 'bar', save, dm));
+  f.onsubmit = async (e) => { e.preventDefault(); const h = host.value.trim(); if (!/^[A-Za-z0-9.-]+(:\d+)?$/.test(h)) { tell('Check the address', 'It should look like 100.101.102.103.'); return; } Object.assign(S.cfg, { host: h, key: key.value.trim() }); try { await desk.setCfg(S.cfg); } catch (x) { tell('The key was not saved', String(x.message || x)); } retryMs = 1000; connect(); if (link) go('desk'); };
+  dm.onclick = demo; snd.onchange = () => { S.cfg.sound = snd.checked; desk.setCfg(S.cfg).catch(() => {}); }; auto.onchange = () => desk.autostart(auto.checked);
+  fill(p, el('h1', '', 'Settings'), el('div', 'panel', el('h2', '', 'Connection'), f), el('div', 'panel', el('h2', '', 'This computer'), el('label', 'chk', snd, el('div', '', 'Play a sound for important alerts')), el('label', 'chk', auto, el('div', '', 'Start with Windows')), el('p', 'mut', 'Closing the window keeps the app running next to the clock, so alerts still arrive. Right-click its icon there to quit.')), el('div', 'mut', 'Version ' + (S.cfg.version || '')));
+}
+
+function render() {
+  const p = S.page; if (p === 'desk') { seg($('syms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY'], ['BANKNIFTY', 'BANK']], S.sym, (v) => { S.sym = v; render(); if (!S.candles[v]) askCandles(); }); seg($('tfs'), [1, 3, 5, 15].map((t) => [t, t + ' min']), S.tf, (v) => { S.tf = v; render(); }); drawChart(true); attn(); dirPanel(); renderAlerts(); }
+  if (p === 'pos') posPage(); if (p === 'oi') oiPage(); if (p === 'bots') botsPage(); if (p === 'set') setPage(); stopBtn();
+}
+$('stop').onclick = askStop;
+setInterval(() => { if (S.conn === 'ok' && S.tick && S.tick.open) askCandles2(); }, 120000);
+function askCandles2() { const keep = chart && chart.timeScale().getVisibleLogicalRange(); askCandles(); if (keep) setTimeout(() => chart.timeScale().setVisibleLogicalRange(keep), 1500); }
+desk.getCfg().then((c) => { S.cfg = c; go('desk'); if (c.demo) demo(); else connect(); });

@@ -1,0 +1,32 @@
+name: Build Windows app
+on:
+  push:
+    branches: [marketpulse-terminal]
+    paths: ['terminal/**', '.github/workflows/terminal-build.yml']
+permissions:
+  contents: write
+concurrency: { group: terminal-build, cancel-in-progress: true }
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults: { run: { working-directory: terminal/app, shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --no-audit --no-fund
+      - run: npm run dist
+      - name: Test the packaged app
+        run: MPT_EXE="$(pwd -W)/dist/win-unpacked/MarketPulse Terminal.exe" npm test
+      - name: Publish
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          (cd dist && sha256sum MarketPulse-Terminal-Setup-*.exe > SHA256.txt)
+          gh release create "terminal-v1.0.${{ github.run_number }}" dist/MarketPulse-Terminal-Setup-*.exe dist/SHA256.txt shots/*.png \
+            --target "$GITHUB_SHA" --prerelease --title "MarketPulse Terminal 1.0 (build ${{ github.run_number }})" \
+            --notes "Windows 10/11, 64-bit. Download the Setup .exe. The pictures use made-up demo numbers."
+      - name: Keep pictures if something failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with: { name: shots, path: terminal/app/shots, if-no-files-found: ignore }

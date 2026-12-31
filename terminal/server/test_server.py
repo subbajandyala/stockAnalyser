@@ -1,0 +1,180 @@
+"""Checks that need no network: python -m unittest terminal/server/test_server.py"""
+import asyncio
+import datetime as dt
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+
+T = pathlib.Path(tempfile.mkdtemp())
+for k, d in (("MPT_ROOT", "r"), ("MPT_PULSE", "p"), ("MPT_IOS", "i")):
+    (T / d).mkdir()
+    os.environ[k] = str(T / d)
+os.environ["MPT_KEY_FILE"] = str(T / "key")
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import server as S  # noqa: E402
+
+LOG = """===== OI trend 2026-12-29 (Tuesday) =====
+🔴 BUY PE — NIFTY 1 PE (2027-01-05) @ ₹1  [OLD] · 5 lots
+===== OI trend 2026-12-30 (Wednesday) =====
+[10:32] NIFTY 25390.0 · NEUTRAL (diff +9%) · CE chg +1
+   NIFTY spot 25,390.0 (+1.0 1m) · ATM 25400 CE ₹1 PE ₹2 · walls CE 25500 (+110) / PE 25300 (-90)
+   levels: below BC/P/TC 25,283 (-108) · ST5 25,227 (-163) | above R1/PDH 25,425 (+35) · CE wall/PD CE wall 25,500 (+110)
+  SENSEX CANDLE PE skipped: NIFTY trade running — one at a time
+[10:33] SENSEX 82650.0 · BULLISH (diff +21%) · CE chg +1
+[10:33] NIFTY PE 25400 PE (2027-01-05): not bought — dropped, next alert can trade
+🔴 BUY PE — NIFTY 25400 PE (2027-01-05) @ ₹121.45  [CANDLE] · 5 lots
+type: x
+why: Strong bear candle 10:30 (1.3× normal)
+stop: index above 25438 (R1/PDH) · premium ₹109.3 (−10%)
+no order — funds ₹1,239 < 1 lot (65 × ₹122.05 = ₹7,933)
+[12:20:39] fast: 💰 LOT 1 PE — NIFTY 25250 PE (2027-01-05) · exit 2 lots
+entry 12:03 ₹140.35 → now ₹152.6 (+9%)
+why: premium up 9%
+order ✓ SELL NIFTY2710525250PE 130 @ ₹152.3
+"""
+
+
+def pos(ts, q, avg, ltp, product="NRML", ex="NFO"):
+    return dict(tradingsymbol=ts, quantity=q, average_price=avg, last_price=ltp, pnl=(ltp - avg) * q, product=product, exchange=ex)
+
+
+class Tests(unittest.TestCase):
+    def test_log(self):
+        p = T / "r" / "oi_trend.log"
+        raw = LOG.encode()
+        p.write_bytes(raw[:700])                             # cut in the middle of a line, as when the bot is writing
+        L = S.OiLog(p)
+        L.poll("2026-12-30")
+        p.write_bytes(raw)
+        L.poll("2026-12-30")
+        self.assertEqual([f["kind"] for f in L.feed], ["skip", "signal", "exit"])
+        skip, sig, ex = L.feed
+        self.assertEqual((skip["time"], skip["text"]), ("10:33", "NIFTY trade running — one at a time"))
+        self.assertEqual((sig["prem"], sig["time"], sig["strike"], sig["side"]), (121.45, "10:33", "25400", "PE"))
+        self.assertTrue(sig["status"].startswith("no order — funds") and sig["text"].startswith("Strong bear"))
+        self.assertEqual((ex["time"], ex["title"]), ("12:20", "LOT 1 · NIFTY 25250 PE (2027-01-05)"))
+        self.assertIn("+9%", ex["text"])
+        self.assertEqual(L.levels["NIFTY"], [[25283, "BC/P/TC"], [25227, "ST5"], [25425, "R1/PDH"], [25500, "CE wall/PD CE wall"]])
+        self.assertEqual(L.walls["NIFTY"], [25500, 25300])
+
+    def test_warnings(self):
+        now, peaks = dt.datetime(2026, 12, 30, 11, 0), {}
+        lv = {"NIFTY": {"below": [25425, "R1"], "above": [25500, "wall"]}}
+        net = [pos("NIFTY2710525400CE", 130, 100, 120), pos("RELIANCE", 5, 10, 11, "CNC", "NSE")]
+        f = lambda o=(), g=(), spot=25450: {w[0] for w in S.build_positions(net, list(o), list(g), 1.0, peaks, lv,  # noqa: E731
+                                                                            {"NIFTY": spot}, now)["rows"][0]["warn"]}
+        self.assertEqual(f(), {"no_stop"})
+        sl = dict(tradingsymbol="NIFTY2710525400CE", status="TRIGGER PENDING", transaction_type="SELL", order_type="SL",
+                  trigger_price=90, pending_quantity=130)
+        self.assertEqual(f([sl]), set())
+        self.assertEqual(f([dict(sl, pending_quantity=65)]), {"part_stop"})
+        gtt = dict(status="active", orders=[dict(transaction_type="SELL", quantity=130)],
+                   condition=dict(tradingsymbol="NIFTY2710525400CE", trigger_values=[90, 150], last_price=120))
+        self.assertEqual(f(g=[gtt]), set())
+        self.assertEqual(f([sl], spot=25400), {"level"})
+        net[0]["last_price"] = 100.0
+        self.assertEqual(f([sl]), {"giveback"})              # 120 → 100
+        net[0]["last_price"] = 88.0
+        self.assertEqual(f([sl]), {"loss"})
+        r = S.build_positions([pos("NIFTY2710525400CE", -65, 100, 90)], [], [], 0, {}, {}, {}, dt.datetime(2027, 1, 5, 15, 10))
+        self.assertEqual({w[0] for w in r["rows"][0]["warn"]}, {"short", "expiry"})
+        rej = [dict(tradingsymbol="A", transaction_type="SELL", status="REJECTED", status_message="Insufficient funds",
+                    order_timestamp="2026-12-29 15:1%d:00" % i) for i in range(4)]
+        r = S.build_positions([], rej, [], 0, {}, {}, {}, now)
+        self.assertEqual((r["n_rejected"], r["rejected"][0]["n"], len(r["warns"])), (4, 4, 1))
+
+    def test_expiry(self):
+        d = dt.date(2026, 12, 30)
+        self.assertEqual(S.expiry_of("NIFTY2710525200PE", d), dt.date(2027, 1, 5))
+        self.assertEqual(S.expiry_of("NIFTY26O0625200PE", d), dt.date(2026, 10, 6))
+        self.assertIsNone(S.expiry_of("SENSEX26DEC82500CE", d))
+
+    def test_stop_resume(self):
+        env, pl = T / "r" / ".env", T / "p" / ".env.local"
+        base = "# c\nKITE_API_KEY=abc=1\nOITR_AUTO_TRADE=1\nKITE_AUTO_TRADE=0\nOI_AUTO_TRADE=1\n"
+        env.write_text(base)
+        env.chmod(0o600)
+        pl.write_text("PULSE_MODE=live\nPULSE_CONFIRM_LIVE=1\nPULSE_MAX_LOTS=1\n")
+        self.assertEqual(len(S.stop_all()), 3)
+        e = S.read_env(env)
+        self.assertEqual((e["OITR_AUTO_TRADE"], e["OITR_MAX_ORDERS"], e["OI_AUTO_TRADE"], e["KITE_API_KEY"]), ("1", "0", "0", "abc=1"))
+        self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(S.read_env(pl)["PULSE_MODE"], "paper")
+        self.assertEqual(S.bot_list(dt.datetime(2026, 12, 30, 11))[0]["orders"], "stopped")
+        self.assertEqual(S.stop_all(), ["Nothing was on"])
+        S.resume_oi()
+        self.assertEqual(env.read_text(), base.replace("OI_AUTO_TRADE=1", "OI_AUTO_TRADE=0").replace("OITR_AUTO_TRADE=0", "OITR_AUTO_TRADE=1"))
+
+
+class FakeKite:
+    """Made-up account. A test never talks to Kite."""
+    def get(self, path, params=None):
+        if path == "/quote/ohlc":
+            return {v[1]: {"last_price": 100.0, "ohlc": {"open": 99, "high": 101, "low": 98, "close": 99}} for v in S.INDEX.values()}
+        if path == "/portfolio/positions":
+            return {"net": [pos("NIFTY27JAN25000CE", 65, 100, 80)]}
+        if path == "/user/margins/equity":
+            return {"net": 1234.5}
+        if path.startswith("/instruments/historical"):
+            return {"candles": [["2026-12-30T09:15:00+0530", 1, 2, 0.5, 1.5, 10]]}
+        return []
+
+
+class FakeRedis:
+    def __init__(self, **_):
+        pass
+
+    async def mget(self, keys):
+        now = dt.datetime.now(S.IST).isoformat()
+        return [json.dumps({"ltp": 25000}) for _ in keys[:-1]] + [json.dumps({"last_ping": now})]
+
+
+class Wire(unittest.TestCase):
+    def test_app_and_server_talk(self):
+        import uvicorn
+        import websockets
+        S.HUB.kite = FakeKite()
+        S.aioredis.Redis = FakeRedis
+        (T / "r/.env").write_text("SECRET=keep\nOITR_AUTO_TRADE=1\n")
+
+        async def go():
+            srv = uvicorn.Server(uvicorn.Config(S.app, host="127.0.0.1", port=0, log_level="error"))
+            task = asyncio.create_task(srv.serve())
+            while not srv.started:
+                await asyncio.sleep(0.05)
+            url = f"ws://127.0.0.1:{srv.servers[0].sockets[0].getsockname()[1]}/ws"
+            async with websockets.connect(url) as w:
+                await w.send(json.dumps({"key": "wrong"}))
+                self.assertEqual(json.loads(await w.recv())["t"], "denied")
+            got = {}
+            async with websockets.connect(url) as w:
+                async def want(t, ok=lambda d: True):
+                    while True:
+                        m = json.loads(await asyncio.wait_for(w.recv(), 65))
+                        got[m["t"]] = m["d"]
+                        if m["t"] == t and ok(m["d"]):
+                            return m["d"]
+                await w.send(json.dumps({"key": S.key()}))
+                await want("hello")
+                await want("tick", lambda d: d["feed"] and d["px"]["NIFTY"]["ltp"] == 25000)
+                await w.send(json.dumps({"op": "candles", "sym": "NIFTY"}))
+                self.assertEqual((await want("candles"))["rows"][0][1:], [1, 2, 0.5, 1.5])
+                await w.send(json.dumps({"op": "resume_oi"}))                     # no confirmation: must do nothing
+                await w.send(json.dumps({"op": "stop_all"}))
+                self.assertIn("no new buys", (await want("did"))[0])
+                await want("bots", lambda d: d[0]["orders"] == "stopped")
+                p = got.get("pos") or await want("pos")
+                self.assertIn("no stop loss", [x[2] for x in p["rows"][0]["warn"]])
+                self.assertEqual(p["funds"], 1234.5)
+            self.assertIn("SECRET=keep", (T / "r/.env").read_text())
+            self.assertIn("OITR_MAX_ORDERS=0", (T / "r/.env").read_text())
+            srv.should_exit = True
+            await task
+        asyncio.run(go())
+
+
+if __name__ == "__main__":
+    unittest.main()
