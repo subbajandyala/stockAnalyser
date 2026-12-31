@@ -253,5 +253,33 @@ class Plan(unittest.TestCase):
         self.assertEqual(self.go(self.BULL, 9000, 500, at="16:00")["state"], "closed")
 
 
+class Squeeze(unittest.TestCase):
+    """Falling highs and rising lows from 9:15, then a close outside."""
+
+    def rows(self, end, n=20):
+        t0, out = 1798588800 // 86400 * 86400 + 33300, []
+        for i in range(n):
+            hi, lo = 25150 - 2.4 * i, 25045 + 1.2 * i
+            c = end if i == n - 1 else lo + 5 if i % 2 else hi - 5
+            out += [[t0 + i * 600 + m * 60, c, max(c, hi if i % 2 == 0 else c), min(c, lo if i % 2 else c), c] for m in range(10)]
+        return out
+
+    def names(self, end, **k):
+        r = self.rows(end, **k)
+        return [(m["t"], m["names"][0], m["sq"]) for m in S.marks(r, 10, r[-1][0] + 60, {}, {}) if "sq" in m]
+
+    def test_states(self):
+        self.assertEqual([x[1] for x in self.names(25130)], ["Squeeze breakout ↑"])
+        self.assertEqual([x[1] for x in self.names(25050)], ["Squeeze breakdown ↓"])
+        self.assertEqual([x[1] for x in self.names(25085)], ["Squeeze forming"])
+        self.assertEqual(self.names(25085, n=12), [])                       # under 2.5 hours: nothing yet
+        up, low = self.names(25130)[0][2]
+        self.assertGreater(up[1], up[3])
+        self.assertLess(low[1], low[3])
+
+    def test_candles_start_at_9_15(self):
+        self.assertEqual({(m["t"] % 86400 - 33300) % 600 for m in S.marks(self.rows(25130), 10, 2 ** 31, {}, {})}, {0})
+
+
 if __name__ == "__main__":
     unittest.main()

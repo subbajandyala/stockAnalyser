@@ -55,7 +55,7 @@ window.startDemo = function (emit) {
   const marks = {};
   for (const s in hist) {
     marks[s] = {};
-    for (const tf of [3, 5, 15]) {
+    for (const tf of [3, 5, 10, 15]) {
       const b = agg(hist[s], tf).slice(0, -1), out = [];
       for (let k = 6; k < b.length; k++) {
         const c = b[k], p = b[k - 1], r = c.high - c.low, d = c.close - c.open, avg = b.slice(k - 6, k).reduce((a, q) => a + q.high - q.low, 0) / 6, m = { t: c.time, names: [], side: d > 0 ? 'bull' : 'bear', bot: false, note: '', lines: [], size: Math.round(r / avg * 10) / 10 };
@@ -67,7 +67,9 @@ window.startDemo = function (emit) {
         if (tf === 3 && r > 1.15 * avg && r < 2 * avg && /ngulf|Strong/.test(m.names[0] || '')) m.bot = true;
         if (m.names.length) out.push(m);
       }
-      marks[s][tf] = out;
+      const q = b.slice(-40, -8), h = q.slice(0, 12).reduce((a, c) => c.high > a.high ? c : a), l = q.slice(0, 12).reduce((a, c) => c.low < a.low ? c : a), e = b[b.length - 1], w = h.high - l.low;     // a made-up squeeze
+      if (tf === 5) out.push({ t: e.time, names: ['Squeeze forming'], side: 'neutral', bot: false, note: '', lines: [], state: 'forming', sq: [[h.time, h.high, e.time, l.low + w * 0.7], [l.time, l.low, e.time, l.low + w * 0.35]] });
+      marks[s][tf] = out.filter((m) => m.sq || tf !== 5 || m.t !== e.time);
     }
   }
   emit('marks', marks);

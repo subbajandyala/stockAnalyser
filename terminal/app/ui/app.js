@@ -146,7 +146,7 @@ const MEAN = {
   'V-bottom': 'A sharp fall that turned straight back up.', 'Spike top': 'A sharp rise that turned straight back down.',
   'Double top': 'Failed twice at the same high, then broke down.', 'Double bottom': 'Held twice at the same low, then broke up.',
   'Head & shoulders': 'Three tops, the middle one highest, then broke down.', 'Inverse head & shoulders': 'Three bottoms, the middle one lowest, then broke up.' };
-const mean = (n) => MEAN[n] || (/[↑]/.test(n) ? 'Closed above the upper line.' : /[↓]/.test(n) ? 'Closed below the lower line.' : '');
+const mean = (n) => MEAN[n] || (n === 'Squeeze forming' ? 'Lower highs and higher lows: the range is shrinking. Watch which line it closes beyond.' : /^Squeeze/.test(n) ? 'The range shrank for over two hours, then price closed outside it.' : '') || (/[↑]/.test(n) ? 'Closed above the upper line.' : /[↓]/.test(n) ? 'Closed below the lower line.' : '');
 const isDoji = (n) => /doji$/i.test(n), isStrong = (n) => /^Strong/.test(n);
 const marksOf = (sym, tf) => ((S.marks[sym] || {})[tf] || []).filter((m) => S.pat === 'all' || (S.pat === 'bot' && m.bot));
 const hhmm = (t) => new Date(t * 1000).toISOString().slice(11, 16);
@@ -158,7 +158,7 @@ const short = (n) => SHORT[n] || n.replace(/ (breakout|breakdown)/, '').replace(
 function patMarks(sym, tf, have, ch, bars) {
   const gap = (ch.timeScale().options() || {}).barSpacing || 6, idx = new Map(bars.map((b, i) => [b.time, i])), free = { up: 1e9, dn: 1e9 }, text = new Map();
   const list = marksOf(sym, tf).filter((m) => have.has(m.t)), name = (m) => m.names.filter((n) => !isDoji(n) && (m.bot || !isStrong(n)));
-  for (const m of list.slice().sort((a, b) => (b.t === S.pick) - (a.t === S.pick) || b.t - a.t)) {
+  for (const m of list.slice().sort((a, b) => (b.t === S.pick) - (a.t === S.pick) || !!b.sq - !!a.sq || b.t - a.t)) {
     const n = name(m); if (!n.length) continue;
     const t = short(n.find((q) => !isStrong(q)) || n[0]), side = m.side === 'bull' ? 'up' : 'dn', half = (t.length * 6.6 + 8) / 2 / gap, i = idx.get(m.t);
     if (!Array.isArray(free[side])) free[side] = [];
@@ -171,8 +171,11 @@ function patMarks(sym, tf, have, ch, bars) {
 }
 function patLines(ch, old, sym, tf, have) {
   old.forEach((l) => ch.removeSeries(l));
+  const line = (o, [t1, v1, t2, v2]) => { const l = ch.addLineSeries({ lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, autoscaleInfoProvider: () => null, ...o }); l.setData([{ time: t1, value: v1 }, { time: t2, value: v2 }]); return l; };
+  const sq = marksOf(sym, tf).filter((m) => m.sq && m.sq.every((l) => have.has(l[0]) && have.has(l[2]) && l[0] < l[2]));      // every squeeze stays drawn; dashed while it is still forming
   const all = marksOf(sym, tf).filter((m) => m.lines.length && m.lines.every((l) => have.has(l[0]) && have.has(l[2]) && l[0] < l[2])), show = all.filter((m) => m.t === S.pick);
-  return (show.length ? show : all.slice(-1)).flatMap((m) => m.lines.map(([t1, v1, t2, v2]) => { const l = ch.addLineSeries({ color: '#5aa2e8', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, autoscaleInfoProvider: () => null }); l.setData([{ time: t1, value: v1 }, { time: t2, value: v2 }]); return l; }));
+  return [...(show.length ? show : all.slice(-1)).flatMap((m) => m.lines.map((l) => line({ color: '#5aa2e8' }, l))),
+    ...sq.flatMap((m) => m.sq.map((l) => line({ color: '#e8edf2', lineWidth: 2, lineStyle: m.state === 'forming' ? 2 : 0 }, l)))];
 }
 function patInfo(node, sym, tf, time) {
   const list = marksOf(sym, tf), m = time ? list.find((x) => x.t === time) : list[list.length - 1];
@@ -188,7 +191,8 @@ const hover = (ch, id, at) => ch.subscribeCrosshairMove((p) => { const [s, tf] =
 const LC = LightweightCharts, theme = { layout: { background: { color: '#14191f' }, textColor: '#8d98a6', fontFamily: '"Segoe UI",sans-serif' }, grid: { vertLines: { color: '#1b2129' }, horzLines: { color: '#1b2129' } }, rightPriceScale: { borderColor: '#252c35' }, timeScale: { borderColor: '#252c35', timeVisible: true, secondsVisible: false, rightOffset: 4 }, crosshair: { mode: 0 }, autoSize: true };
 let deskMarks = null, sigMarks = null, zoomT, pat1 = [], pat2 = [], chart, ser, lines = [], lineSig = '', bars = [];
 function askCandles() { if (link) for (const sym of new Set(S.page === 'sig' ? [S.sigsym] : [S.sym])) link.send({ op: 'candles', sym }); }
-function agg(rows, tf) { const out = []; for (const [t, o, h, l, c] of rows) { const k = t - t % (tf * 60), b = out[out.length - 1]; if (b && b.time === k) { b.high = Math.max(b.high, h); b.low = Math.min(b.low, l); b.close = c; } else out.push({ time: k, open: o, high: h, low: l, close: c }); } return out; }
+const slot = (t, tf) => t - ((t % 86400 - 33300) % (tf * 60) + tf * 60) % (tf * 60);              // candles start at 9:15, as in Kite
+function agg(rows, tf) { const out = []; for (const [t, o, h, l, c] of rows) { const k = slot(t, tf), b = out[out.length - 1]; if (b && b.time === k) { b.high = Math.max(b.high, h); b.low = Math.min(b.low, l); b.close = c; } else out.push({ time: k, open: o, high: h, low: l, close: c }); } return out; }
 function drawChart(fit) {
   if (!chart) { chart = LC.createChart($('chart'), theme); hover(chart, 'info1', () => [S.sym, S.tf]); onZoom(chart, () => deskMarks); ser = chart.addCandlestickSeries({ upColor: '#35b57c', downColor: '#e5605a', wickUpColor: '#35b57c', wickDownColor: '#e5605a', borderVisible: false, priceFormat: { type: 'price', precision: 1, minMove: 0.1 } }); }
   const rows = S.candles[S.sym]; bars = rows ? agg(rows, S.tf) : []; ser.setMarkers([]); ser.setData(dress(bars, S.sym, S.tf));
@@ -205,14 +209,17 @@ function liveBar() {
   if (S.page === 'sig' && sgs && sgFit === S.sigsym && S.candles[S.sigsym]) { const b = agg(S.candles[S.sigsym].slice(-6), 3).pop(), k = b && agg(S.candles[S.sigsym].filter((r) => r[0] >= b.time), 3)[0]; if (k) sgs.update(k); }
   const rows = S.candles[S.sym], p = t.px[S.sym] && t.px[S.sym].ltp; if (!rows || !p) return;
   if (S.page !== 'desk' || !ser) return;
-  const b = agg(rows.slice(-S.tf - 1), S.tf).pop(), k = m - m % (S.tf * 60), all = agg(rows.filter((r) => r[0] >= k), S.tf)[0] || b; ser.update(all); levelLines();
+  const b = agg(rows.slice(-S.tf - 1), S.tf).pop(), k = slot(m, S.tf), all = agg(rows.filter((r) => r[0] >= k), S.tf)[0] || b; ser.update(all); levelLines();
 }
 function levelLines() {
   if (!ser) return;
   const lv = (S.oi && S.oi.levels[S.sym]) || [], p = S.tick && S.tick.px[S.sym] ? S.tick.px[S.sym].ltp : 0;
   const pick = [...lv.filter((x) => x[0] <= p).sort((a, b) => b[0] - a[0]).slice(0, 2), ...lv.filter((x) => x[0] > p).sort((a, b) => a[0] - b[0]).slice(0, 2)];
-  const sig = S.sym + JSON.stringify(pick); if (sig === lineSig) return; lineSig = sig;
+  const all = S.candles[S.sym] || [], d = all.length && Math.floor(all[all.length - 1][0] / 86400), today = all.filter((r) => Math.floor(r[0] / 86400) === d);
+  const ends = today.length ? [[Math.max(...today.map((r) => r[2])), 'Day high'], [Math.min(...today.map((r) => r[3])), 'Day low']] : [];
+  const sig = S.sym + JSON.stringify([pick, ends]); if (sig === lineSig) return; lineSig = sig;
   lines.forEach((l) => ser.removePriceLine(l)); lines = pick.map(([v, n]) => ser.createPriceLine({ price: v, color: v > p ? '#a65b57' : '#3f8a68', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: n }));
+  for (const [price, title] of ends) lines.push(ser.createPriceLine({ price, title, color: '#b9c2cd', lineWidth: 1, lineStyle: 0, axisLabelVisible: true }));
 }
 
 // ── live desk panels ──
@@ -369,7 +376,7 @@ function setPage() {
 }
 
 function render() {
-  const p = S.page; if (p === 'desk') { seg($('syms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY'], ['BANKNIFTY', 'BANK']], S.sym, (v) => { S.sym = v; render(); if (!S.candles[v]) askCandles(); }); seg($('tfs'), [1, 3, 5, 15].map((t) => [t, t + 'm']), S.tf, (v) => { S.tf = v; render(); }); drawChart(true); attn(); dirPanel(); renderAlerts(); }
+  const p = S.page; if (p === 'desk') { seg($('syms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY'], ['BANKNIFTY', 'BANK']], S.sym, (v) => { S.sym = v; render(); if (!S.candles[v]) askCandles(); }); seg($('tfs'), [1, 3, 5, ...(S.cfg.view ? [] : [10]), 15].map((t) => [t, t + 'm']), S.tf, (v) => { S.tf = v; render(); }); drawChart(true); attn(); dirPanel(); renderAlerts(); }
   if (p === 'al') alertsPage();
   if (p === 'sig') { sigPage(); if (!S.candles[S.sigsym]) askCandles(); }
   if (p === 'pos') posPage(); if (p === 'oi') oiPage(); if (p === 'bots') botsPage(); if (p === 'set') setPage(); stopBtn();

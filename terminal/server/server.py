@@ -463,18 +463,51 @@ def pattern_lines(b: list, i: int, key: tuple) -> list:
     return [seg(hi(h1), (i, P["at"](hi(h1), hi(h2), i))), seg(lo(l1), (i, P["at"](lo(l1), lo(l2), i)))]
 
 
+def squeeze(b: list, i: int, tf: int, mins: int = 150) -> dict | None:
+    """A triangle squeeze on today's candles before i: a high and a low early on, then lower highs and higher lows.
+    → {"state": "forming" / "up" / "down", "up": (j1, v1, v at i), "lo": (…)} — only candles up to i are used."""
+    day, d0 = b[i]["t"] // 86400, i
+    while d0 > 0 and b[d0 - 1]["t"] // 86400 == day:
+        d0 -= 1
+    need = max(8, -(-mins // tf))
+    for s in range(d0, i - need + 1):                       # the longest one first
+        w = range(s, i)
+        h1, l1 = max(w, key=lambda j: b[j]["high"]), min(w, key=lambda j: b[j]["low"])
+        n, size = i - s, b[h1]["high"] - b[l1]["low"]
+        if min(h1, l1) != s or max(h1, l1) - s > 0.45 * n or size < 0.0015 * b[i]["close"]:
+            continue
+        gap = max(3, n // 5)
+        far_h, far_l = range(h1 + gap, i), range(l1 + gap, i)
+        if not far_h or not far_l:
+            continue
+        mh = max((b[j]["high"] - b[h1]["high"]) / (j - h1) for j in far_h)
+        ml = min((b[j]["low"] - b[l1]["low"]) / (j - l1) for j in far_l)
+        up, lo = (lambda j: b[h1]["high"] + mh * (j - h1)), (lambda j: b[l1]["low"] + ml * (j - l1))   # noqa: E731
+        if mh >= 0 or ml <= 0 or up(i) - up(s) > -0.1 * size or lo(i) - lo(s) < 0.1 * size:
+            continue                                        # both lines must lean inwards
+        if not 0.1 * size <= up(i) - lo(i) <= 0.6 * size:
+            continue
+        tol = 0.05 * size
+        if any(b[j]["close"] > up(j) + tol for j in range(h1, i)) or any(b[j]["close"] < lo(j) - tol for j in range(l1, i)):
+            continue                                        # it has already broken out
+        c = b[i]["close"]
+        return {"state": "up" if c > up(i) + tol else "down" if c < lo(i) - tol else "forming",
+                "up": (h1, b[h1]["high"], up(i)), "lo": (l1, b[l1]["low"], lo(i)), "start": s}
+    return None
+
+
 def marks(rows: list, tf: int, upto: int, e: dict, cache: dict) -> list:
     """Patterns on the closed tf-minute candles of the last two days. rows = [[epoch, o, h, l, c]], upto = epoch now."""
     P, by = pattern_rules(), {}
     for t, o, h, lo, c in rows:
-        k = t - t % (tf * 60)
+        k = t - (t % 86400 - 33300) % (tf * 60)                  # candles start at 9:15, as in Kite
         x = by.get(k)
         by[k] = {"t": k, "open": o, "high": h, "low": lo, "close": c} if not x else \
             dict(x, high=max(x["high"], h), low=min(x["low"], lo), close=c)
     b = [by[k] for k in sorted(by) if k + tf * 60 <= upto]
     days = sorted({x["t"] // 86400 for x in b})[-2:]
     lo_m, hi_m = float(e.get("OITR_CANDLE_MIN") or 1.2), float(e.get("OITR_CANDLE_MAX") or 2)
-    out, seen, last_turn = [], set(), {}
+    out, seen, last_turn, broke = [], set(), {}, 0
     for i in range(6, len(b)):
         if b[i]["t"] // 86400 not in days:
             continue
@@ -492,8 +525,8 @@ def marks(rows: list, tf: int, upto: int, e: dict, cache: dict) -> list:
                 bars = [(dt.datetime.fromtimestamp(r[0], dt.timezone.utc).replace(tzinfo=None), *r[1:5]) for r in rows
                         if r[0] < b[i]["t"] + 180]
                 bot = bot_rules()["candle3"](bars, d.date(), d.hour * 60 + d.minute + 2)
-            cache[key] = (found, bot)
-        found, bot = cache[key]
+            cache[key] = (found, bot, squeeze(b, i, tf))
+        found, bot, sq = cache[key]
         m = {"t": b[i]["t"], "names": [], "side": "neutral", "bot": False, "note": "", "lines": []}
         for n, s, d, ch in found:
             if n in ("V-bottom", "Spike top"):                       # one mark per turn
@@ -514,6 +547,14 @@ def marks(rows: list, tf: int, upto: int, e: dict, cache: dict) -> list:
             m["bot"] = lo_m <= bot["mult"] < hi_m
             m["side"] = "bull" if bot["side"] == "CE" else "bear"
             m["size"] = round(bot["mult"], 1)
+        if sq and b[sq["start"]]["t"] > broke and (sq["state"] != "forming" or i == len(b) - 1):
+            (h1, vh, up), (l1, vl, low), st = sq["up"], sq["lo"], sq["state"]
+            m["sq"] = [[b[h1]["t"], round(vh, 2), b[i]["t"], round(up, 2)], [b[l1]["t"], round(vl, 2), b[i]["t"], round(low, 2)]]
+            m["state"] = st
+            m["names"].insert(0, {"up": "Squeeze breakout ↑", "down": "Squeeze breakdown ↓"}.get(st, "Squeeze forming"))
+            m["note"] = f"range squeezed from {vh - vl:,.0f} to {up - low:,.0f} points · lines at {up:,.1f} and {low:,.1f}"
+            if st != "forming":
+                broke, m["side"] = b[i]["t"], "bull" if st == "up" else "bear"      # one mark per triangle
         if m["names"]:
             out.append(m)
     return out
@@ -956,10 +997,10 @@ class Hub:
 
     def all_marks(self, up: int) -> dict:
         e = read_env(ROOT / ".env")
-        if sum(map(len, self.pat_cache.values())) > 9000:
+        if sum(map(len, self.pat_cache.values())) > 12000:
             self.pat_cache.clear()
         return {n: {str(tf): marks([r for r in h[1] if r[0] < up - up % 60], tf, up, e, self.pat_cache.setdefault(n, {}))
-                    for tf in (3, 5, 15)} for n, h in list(self.hist.items())}
+                    for tf in (3, 5, 10, 15)} for n, h in list(self.hist.items())}
 
     async def candles(self, sym: str, keep: float | None = None) -> dict:
         t, rows = self.hist.get(sym, (0, []))
