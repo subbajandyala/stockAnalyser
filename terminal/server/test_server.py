@@ -13,6 +13,8 @@ for k, d in (("MPT_ROOT", "r"), ("MPT_PULSE", "p"), ("MPT_IOS", "i")):
     (T / d).mkdir()
     os.environ[k] = str(T / d)
 os.environ["MPT_KEY_FILE"] = str(T / "key")
+os.environ["MPT_ALERTS"] = str(T / "alerts.jsonl")
+os.environ["MPT_NTFY"] = "ws://127.0.0.1:9"        # nothing listens there
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import server as S  # noqa: E402
 
@@ -174,6 +176,35 @@ class Wire(unittest.TestCase):
             srv.should_exit = True
             await task
         asyncio.run(go())
+
+
+class Alerts(unittest.TestCase):
+    def test_labels(self):
+        for title, want, side in (
+                ("🟢 NIFTY BUY CE — candle + OI", "BUY", "CE"), ("⚪ NOT BOUGHT — SENSEX PE signal", "NOT BOUGHT", "PE"),
+                ("⚠️ 🔴 NIFTY BUY PE — candle + OI", "CHECK", "PE"), ("💰 LOT 1 NIFTY PE — +9% · 2 of 5 lots", "SELL", "PE"),
+                ("❌ STOP SENSEX CE — -10%", "SELL", "CE"), ("🔒 LOCK NIFTY CE — +12%", "SELL", "CE"), ("⏰ EXIT NIFTY PE — +2%", "SELL", "PE"),
+                ("📈 NIFTY CE riding — passed R1", "HOLD", "CE"), ("🎯 SENSEX HUNT ON — CE sellers (x)", "WAIT", "CE"),
+                ("❎ SENSEX CE trap hunt FAILED", "WAIT", "CE"), ("💥 SENSEX GAMMA BLAST ↓ — 82000 PE 2.1×", "BLAST", "PE"),
+                ("📋 OI trend report 30 Dec", "INFO", ""), ("OI monitor 10:15: 3 update(s)", "INFO", ""),
+                ("CPR+ADX SHORT: TCS ▼ | ★★", "SHORT", ""), ("CPR+ADX STRONG BUY: INFY ▲", "BUY", ""),
+                ("Chart Bot: NIFTY has NO stop loss", "CHECK", ""), ("Chart Auto-Trade NOT PLACED: NIFTY", "NOT BOUGHT", ""),
+                ("NIFTY Pulse: CE armed", "WAIT", "CE"), ("IOS NIFTY EXIT WIN", "SELL", ""), ("⚠️ OI trend orders failed", "CHECK", "")):
+            got = S.label(title)
+            self.assertEqual((got["label"], got["side"]), (want, side), title)
+
+    def test_kept_once_and_after_restart(self):
+        m = {"id": "abc", "time": int(S.time.time()), "topic": "t", "title": "🟢 NIFTY BUY CE — x", "message": "a\nb"}
+
+        async def go():
+            h = S.Hub()
+            await h.keep(S.push_item(m, {"t": "OI bot"}))
+            await h.keep(S.push_item(m, {"t": "OI bot"}))
+            return h
+        n = len(S.Hub().alerts)
+        self.assertEqual(len(asyncio.run(go()).alerts), n + 1)
+        a = S.Hub().alerts[-1]
+        self.assertEqual((a["title"], a["bot"], a["label"], a["sev"]), ("NIFTY BUY CE — x", "OI bot", "BUY", 2))
 
 
 BOT = pathlib.Path("/root/stockAnalyser/scripts/oi_trend_bot.py")

@@ -8,15 +8,19 @@ const sgn = (v, f) => (v > 0 ? '+' : v < 0 ? '−' : '') + f(Math.abs(v));
 const lakh = (v) => sgn(v / 1e5, (a) => a.toFixed(2)) + ' L';
 const tone = (v) => v > 0 ? 'up' : v < 0 ? 'dn' : 'mut';
 
-const S = { page: 'desk', sym: 'SENSEX', tf: 5, oisym: 'SENSEX', sigsym: 'SENSEX', plan: null, cfg: {}, tick: null, oi: null, feed: [], pos: null, bots: [], alerts: [], candles: {}, err: {}, conn: 'off', demo: false };
+const S = { page: 'desk', sym: 'SENSEX', tf: 5, oisym: 'SENSEX', sigsym: 'SENSEX', plan: null, alf: 'all', seen: +localStorage.seen || 0, newFrom: 0, open: new Set(), cfg: {}, tick: null, oi: null, feed: [], pos: null, bots: [], alerts: [], candles: {}, err: {}, conn: 'off', demo: false };
 let link = null, retry = null, retryMs = 1000, askedStop = false;
 
 // ── navigation ──
-const PAGES = [['desk', 'Live desk'], ['sig', 'OI + Chart'], ['pos', 'Positions'], ['oi', 'OI live'], ['bots', 'Bots'], ['set', 'Settings']];
-function go(p) { S.page = p; document.querySelectorAll('.page').forEach((x) => x.classList.toggle('on', x.id === 'p-' + p)); nav(); render(); }
+const PAGES = [['desk', 'Live desk'], ['sig', 'OI + Chart'], ['al', 'Alerts'], ['pos', 'Positions'], ['oi', 'OI live'], ['bots', 'Bots'], ['set', 'Settings']];
+const unread = () => S.demo && !S.alerts.length ? 0 : S.alerts.filter((a) => (a.ts || 0) > S.seen).length;
+function visit() { S.newFrom = S.newFrom || S.seen; S.seen = Math.max(S.seen, ...S.alerts.map((a) => a.ts || 0)); if (!S.demo) localStorage.seen = S.seen; }
+function go(p) { if (p === 'al' && S.page !== 'al') { S.newFrom = 0; visit(); }
+  S.page = p; document.querySelectorAll('.page').forEach((x) => x.classList.toggle('on', x.id === 'p-' + p)); nav(); render(); }
 function nav() {
   const n = S.pos ? S.pos.rows.filter((r) => r.warn.some((w) => w[1] >= 3)).length : 0;
-  fill($('nav'), ...PAGES.map(([id, name]) => { const b = el('button', S.page === id ? 'on' : '', name); if (id === 'pos' && n) b.append(el('span', 'badge', String(n))); b.onclick = () => go(id); return b; }));
+  const u = unread(); document.title = (u ? `(${u} new) ` : '') + 'MarketPulse Terminal';
+  fill($('nav'), ...PAGES.map(([id, name]) => { const b = el('button', S.page === id ? 'on' : '', name); if (id === 'pos' && n) b.append(el('span', 'badge', String(n))); if (id === 'al' && u) b.append(el('span', 'badge new', (u > 99 ? '99+' : u) + ' new')); b.onclick = () => go(id); return b; }));
 }
 const seg = (node, list, cur, set) => fill(node, ...list.map(([v, t]) => { const b = el('button', v === cur ? 'on' : '', t); b.onclick = () => set(v); return b; }));
 
@@ -24,7 +28,7 @@ const seg = (node, list, cur, set) => fill(node, ...list.map(([v, t]) => { const
 function setConn(c, text) { S.conn = c; const n = $('conn'); n.className = 'conn ' + (c === 'ok' ? 'ok' : c === 'demo' ? 'demo' : c === 'off' ? '' : 'bad'); n.lastChild.textContent = text; }
 function disconnect() { clearTimeout(retry); if (link) { const l = link; link = null; l.close(); } }
 function connect() {
-  disconnect(); S.demo = false;
+  disconnect(); if (S.demo) S.seen = +localStorage.seen || 0; S.demo = false;
   const { host, key } = S.cfg;
   if (!host || !key) { setConn('off', 'Not connected'); go('set'); return; }
   setConn('wait', 'Connecting');
@@ -41,11 +45,11 @@ function connect() {
     setConn('bad', 'No connection, trying again'); banner(); retry = setTimeout(connect, retryMs); retryMs = Math.min(retryMs * 2, 15000);
   };
 }
-function demo() { disconnect(); Object.assign(S, { demo: true, alerts: [], candles: {}, err: {}, plan: null }); setConn('demo', 'Demo, made-up numbers'); link = { send: () => {}, close: () => {} }; const l = startDemo(on); link = l; askCandles(); go('desk'); }
+function demo() { disconnect(); Object.assign(S, { demo: true, alerts: [], candles: {}, err: {}, plan: null, seen: 1, newFrom: 0 }); setConn('demo', 'Demo, made-up numbers'); link = { send: () => {}, close: () => {} }; const l = startDemo(on); link = l; askCandles(); go('desk'); }
 
 // ── messages ──
 function on(t, d) {
-  if (t === 'hello') { S.alerts = d.alerts || []; S.err = {}; askCandles(); renderAlerts(); }
+  if (t === 'hello') { S.alerts = d.alerts || []; S.err = {}; askCandles(); renderAlerts(); if (S.page === 'al') { visit(); alertsPage(); } nav(); }
   else if (t === 'tick') { S.tick = d; header(); liveBar(); if (S.page === 'desk') dirPanel(); }
   else if (t === 'plan') { S.plan = d; if (S.page === 'sig') cards(); }
   else if (t === 'oi') { S.oi = d; if (S.page === 'sig') sigPage(); if (S.page === 'oi') oiPage(); if (S.page === 'desk') { dirPanel(); levelLines(); } }
@@ -55,7 +59,7 @@ function on(t, d) {
   else if (t === 'kite_err') { S.err.kite = d; banner(); }
   else if (t === 'bots') { S.bots = d; if (S.page === 'bots') botsPage(); stopBtn(); }
   else if (t === 'candles') { S.candles[d.sym] = d.rows; if (S.page === 'sig' && d.sym === S.sigsym) sigPage(); if (S.page === 'desk' && d.sym === S.sym) drawChart(true); }
-  else if (t === 'alert') { S.alerts.push(d); S.alerts = S.alerts.slice(-200); renderAlerts(); ring(d); }
+  else if (t === 'alert') { S.alerts.push(d); S.alerts.sort((a, b) => (a.ts || 0) - (b.ts || 0)); S.alerts = S.alerts.slice(-300); renderAlerts(); ring(d); if (S.page === 'al' && document.hasFocus()) visit(); if (S.page === 'al') alertsPage(); nav(); }
   else if (t === 'did') { askedStop = false; tell('Done', ...d); }
   else if (t === 'op_err') { if (d.op === 'candles') { $('chartnote').textContent = 'Chart history not available: ' + d.why; } else { askedStop = false; tell('That did not work', d.why, 'Nothing was confirmed. Check the Bots page.'); } }
 }
@@ -72,7 +76,8 @@ function banner() {
 // ── alerts ──
 let audio;
 function ring(a) {
-  desk.notify({ title: a.title, body: a.text, sev: a.sev });
+  if (a.sev < 1) return;
+  desk.notify({ title: (a.label ? a.label + ': ' : '') + a.title, body: a.text, sev: a.sev });
   if (S.cfg.sound === false || a.sev < 2) return;
   try {
     audio = audio || new AudioContext();
@@ -83,7 +88,20 @@ function ring(a) {
   } catch { /* no sound device */ }
 }
 function renderAlerts() {
-  fill($('alerts'), ...(S.alerts.length ? S.alerts.slice().reverse().map((a) => el('div', 'item', el('time', '', a.time), el('div', '', el('b', a.sev >= 3 ? 'dn' : a.sev === 2 ? 'warn' : '', a.title), el('p', '', a.text)))) : [el('div', 'empty', 'No alerts yet today.')]));
+  fill($('alerts'), ...(S.alerts.length ? S.alerts.slice(-40).reverse().map((a) => el('div', 'item', el('time', '', a.time), el('div', '', el('b', a.sev >= 3 ? 'dn' : a.sev === 2 ? 'warn' : '', a.title), el('p', '', a.text)))) : [el('div', 'empty', 'No alerts yet today.')]));
+}
+
+function alertsPage() {
+  const n = { all: 0, buy: 0, sell: 0, wait: 0, check: 0 }; for (const a of S.alerts) { n.all++; if (a.group in n) n[a.group]++; }
+  seg($('alf'), [['all', 'All'], ['buy', 'Buy'], ['sell', 'Sell'], ['wait', 'Wait'], ['check', 'Check']].map(([k, t]) => [k, `${t} ${n[k]}`]), S.alf, (v) => { S.alf = v; alertsPage(); });
+  const box = $('allist'), y = box.scrollTop, out = [], today = S.tick ? S.tick.min.slice(0, 10) : ''; let day;
+  for (const a of S.alerts.slice().reverse()) {
+    if (S.alf !== 'all' && a.group !== S.alf) continue;
+    if (a.day && a.day !== day) { day = a.day; out.push(el('div', 'dayh', day === today ? 'Today' : new Date(day + 'T00:00').toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long' }))); }
+    const r = el('div', 'al' + ((a.ts || 0) > S.newFrom ? ' new' : '') + (S.open.has(a.id) ? ' open' : ''), el('time', '', a.time), el('span', 'tag ' + (a.group || ''), (a.label || 'INFO') + (a.side && ['BUY', 'SELL', 'BLAST'].includes(a.label) ? ' ' + a.side : '')), el('div', '', el('b', '', a.title), el('p', '', a.text)), el('span', 'bot', a.bot || ''));
+    r.onclick = () => { if (String(getSelection())) return; r.classList.toggle('open') ? S.open.add(a.id) : S.open.delete(a.id); }; out.push(r);
+  }
+  fill(box, ...(out.length ? out : [el('div', 'empty', S.alerts.length ? 'None of this kind.' : 'No alerts yet. New ones appear here as soon as a bot sends them.')])); box.scrollTop = y;
 }
 
 // ── header ──
@@ -254,10 +272,12 @@ function setPage() {
 
 function render() {
   const p = S.page; if (p === 'desk') { seg($('syms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY'], ['BANKNIFTY', 'BANK']], S.sym, (v) => { S.sym = v; render(); if (!S.candles[v]) askCandles(); }); seg($('tfs'), [1, 3, 5, 15].map((t) => [t, t + ' min']), S.tf, (v) => { S.tf = v; render(); }); drawChart(true); attn(); dirPanel(); renderAlerts(); }
+  if (p === 'al') alertsPage();
   if (p === 'sig') { sigPage(); if (!S.candles[S.sigsym]) askCandles(); }
   if (p === 'pos') posPage(); if (p === 'oi') oiPage(); if (p === 'bots') botsPage(); if (p === 'set') setPage(); stopBtn();
 }
 $('stop').onclick = askStop;
+window.addEventListener('focus', () => { if (S.page === 'al') { visit(); nav(); } });
 setInterval(() => { if (S.conn === 'ok' && S.tick && S.tick.open) askCandles2(); }, 120000);
 function askCandles2() { if (S.page === 'sig') return askCandles(); const keep = chart && chart.timeScale().getVisibleLogicalRange(); askCandles(); if (keep) setTimeout(() => chart.timeScale().setVisibleLogicalRange(keep), 1500); }
 desk.getCfg().then((c) => { S.cfg = c; go('desk'); if (c.demo) demo(); else connect(); });

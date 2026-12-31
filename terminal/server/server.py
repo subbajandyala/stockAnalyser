@@ -33,11 +33,13 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 ROOT = pathlib.Path(os.environ.get("MPT_ROOT", "/root/stockAnalyser"))
 PULSE = pathlib.Path(os.environ.get("MPT_PULSE", "/root/pulse"))
 IOS = pathlib.Path(os.environ.get("MPT_IOS", "/root/ios"))
+ALERT_FILE = pathlib.Path(os.environ.get("MPT_ALERTS", "/root/.marketpulse_terminal_alerts.jsonl"))
+NTFY = os.environ.get("MPT_NTFY", "wss://ntfy.sh")
 KEY_FILE = pathlib.Path(os.environ.get("MPT_KEY_FILE", "/root/.marketpulse_terminal_key"))
 INDEX = {"NIFTY": (256265, "NSE:NIFTY 50"), "SENSEX": (265, "BSE:SENSEX"), "BANKNIFTY": (260105, "NSE:NIFTY BANK")}
 VIX = "NSE:INDIA VIX"
@@ -509,6 +511,55 @@ def plan(sym: str, now: dt.datetime, bars: list, rows: list, walls: list | None,
     return {"state": st, "head": head, "text": text, "steps": [s1, s2, s3], "from": frm, "until": until}
 
 
+# ───────────────────────── alerts: every bot push, with a plain label ─────────────────────────
+def topics() -> dict:
+    """ntfy topic → bot name, with the same defaults the bots use."""
+    e = read_env(ROOT / ".env")
+    pe = {**read_env(PULSE / ".env"), **read_env(PULSE / ".env.local")}
+    out: dict = {}
+    for t, n in ((e.get("OITR_TOPIC") or "oi-change-alert-index", "OI bot"), (e.get("GB_TOPIC"), "Gamma bot"),
+                 (e.get("OI_NTFY_TOPIC"), "OI monitor"), (e.get("HAMMER_NTFY_TOPIC"), "Hammer scan"),
+                 (pe.get("PULSE_NTFY_TOPIC") or "nifty-pulse", "NIFTY Pulse"),
+                 (e.get("IOS_NTFY_TOPIC") or "index-oi-structure", "Index bot"), (e.get("NTFY_TOPIC"), "Bots")):
+        if t and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", t):
+            out.setdefault(t, n)
+    return out
+
+
+LABELS = (  # first match wins; tested on the push title
+    ("INFO", r"report|scorecard|\btest\b|update"),
+    ("NOT BOUGHT", r"not bought|not placed|no buy|not filled"),
+    ("WAIT", r"\bhunt\b|\btrap\b|says no|skipped|no trade|no chase|expired|cancelled|armed|^top:"),
+    ("CHECK", r"⚠|failed|error|no stop loss|manually"),
+    ("HOLD", r"riding|stop to entry|trailing"),
+    ("SELL", r"\bexit(ed)?\b|\blot 1\b|\bstop\b|\btarget\b|\bhalf\b|\block\b|profit lock|booked|\bT1\b|square-off|closed|\bsell\b"),
+    ("BLAST", r"\bblast\b"),
+    ("SHORT", r"\bshort\b"),
+    ("BUY", r"\bbuy\b|bought|order placed"),
+)
+GROUP = {"BUY": "buy", "BLAST": "buy", "SELL": "sell", "SHORT": "sell", "WAIT": "wait", "HOLD": "wait", "NOT BOUGHT": "wait",
+         "CHECK": "check"}
+
+
+def label(title: str) -> dict:
+    lb = next((n for n, rx in LABELS if re.search(rx, title, re.I)), "INFO")
+    sd = re.search(r"\b(CE|PE)\b", title)
+    return {"label": lb, "group": GROUP.get(lb, "info"),
+            "side": sd[1] if sd else "CE" if "↑" in title else "PE" if "↓" in title else ""}
+
+
+def push_item(m: dict, names: dict) -> dict:
+    t, bot = str(m.get("title") or ""), names.get(m.get("topic"), "Bots")
+    text = str(m.get("message") or "")
+    title = re.sub(r"^[^\w₹+]+", "", t) or text[:80]
+    for rx, n in ((r"\bhunt\b|\btrap\b|\bblast\b", "Gamma bot"), (r"^chart|chart bot", "Chart bot"), (r"^cpr", "CPR + ADX")):
+        if re.search(rx, title, re.I):
+            bot = n
+    lb, prio = label(t), int(m.get("priority") or 3)
+    sev = 0 if prio <= 2 or time.time() - m["time"] > 180 else 2 if lb["group"] in ("buy", "sell", "check") else 1
+    return {"id": m["id"], "ts": m["time"], "sev": sev, "title": title[:200], "text": text[:3000], "bot": bot, "src": "ntfy", **lb}
+
+
 # ───────────────────────── hub ─────────────────────────
 
 class Hub:
@@ -522,9 +573,11 @@ class Hub:
         self.peaks: dict = {}
         self.anchor: dict = {}
         self.fired: dict = {}
-        self.alerts: list = []
+        self.alerts: list = self.load()
+        self.ntfy_ok = False
         self.hist: dict = {}
         self.live: dict = {}
+        self.jobs: set = set()
         self.asked: dict = {}
         self.day = ""
         self.fail: list = []
@@ -549,20 +602,75 @@ class Hub:
             except Exception:
                 self.clients.discard(ws)
 
-    async def alert(self, key: str, sev: int, title: str, text: str, gap: int = 1800) -> None:
+    @staticmethod
+    def load() -> list:
+        """The last 300 alerts, kept on disk so nothing sent while the app or this server was off is lost."""
+        out = []
+        if ALERT_FILE.exists():
+            for x in ALERT_FILE.read_text(encoding="utf-8").splitlines()[-300:]:
+                with contextlib.suppress(ValueError):
+                    out.append(json.loads(x))
+            tmp = ALERT_FILE.with_suffix(".tmp")
+            tmp.touch(mode=0o600)
+            tmp.write_text("".join(json.dumps(a, ensure_ascii=False) + "\n" for a in out), encoding="utf-8")
+            tmp.replace(ALERT_FILE)
+        else:
+            ALERT_FILE.touch(mode=0o600)
+        return out
+
+    async def keep(self, a: dict) -> None:
+        if any(x["id"] == a["id"] for x in self.alerts):
+            return
+        t = dt.datetime.fromtimestamp(a["ts"], IST)
+        a.update(time=t.strftime("%H:%M"), day=str(t.date()))
+        self.alerts = sorted(self.alerts + [a], key=lambda x: x["ts"])[-300:]
+        with ALERT_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(a, ensure_ascii=False) + "\n")
+        await self.send("alert", a)
+        self.last.pop("alert", None)
+
+    async def pushes(self) -> None:
+        """Listens to the bots' own ntfy topics: the same messages the phone gets. It never publishes."""
+        import websockets
+        wait = 5
+        while True:
+            try:
+                names = topics()
+                ids = [a["id"] for a in self.alerts if a.get("src") == "ntfy"]
+                async with websockets.connect(f"{NTFY}/{','.join(names)}/ws?since={ids[-1] if ids else '12h'}",
+                                              open_timeout=15) as w:
+                    self.ntfy_ok, wait = True, 5
+                    async for raw in w:
+                        m = json.loads(raw)
+                        if m.get("event") == "message":
+                            await self.keep(push_item(m, names))
+            except Exception as ex:
+                print("ntfy:", type(ex).__name__, flush=True)
+            self.ntfy_ok = False
+            await asyncio.sleep(wait)
+            wait = min(wait * 2, 120)
+
+    async def backup(self, key: str, sev: int, title: str, text: str, sym: str, side: str, lb: str) -> None:
+        """A signal seen in the bot's log. Shown only if its push has not arrived (ntfy allows 250 a day)."""
+        await asyncio.sleep(8)
+        now = time.time()
+        if not any(a.get("src") == "ntfy" and now - a["ts"] < 150 and sym in a["title"] and a.get("side") == side
+                   for a in self.alerts):
+            await self.alert(key, sev, title, text, lb=lb, side=side, bot="OI bot")
+
+    async def alert(self, key: str, sev: int, title: str, text: str, gap: int = 1800, lb: str = "CHECK", side: str = "",
+                    bot: str = "Terminal") -> None:
         """One alert per key every `gap` seconds."""
         if time.time() - self.fired.get(key, 0) < gap:
             return
         self.fired[key] = time.time()
-        a = {"id": secrets.token_hex(4), "time": now_ist().strftime("%H:%M"), "sev": sev, "title": title, "text": text}
-        self.alerts = (self.alerts + [a])[-200:]
-        await self.send("alert", a)
-        self.last.pop("alert", None)
+        await self.keep({"id": secrets.token_hex(4), "ts": int(time.time()), "sev": sev, "title": title, "text": text, "bot": bot,
+                         "src": "terminal", "label": lb, "group": GROUP.get(lb, "info"), "side": side})
 
     def new_day(self) -> None:
         d = str(now_ist().date())
         if d != self.day:
-            self.day, self.alerts, self.fired, self.peaks, self.anchor, self.hist = d, [], {}, {}, {}, {}
+            self.day, self.fired, self.peaks, self.anchor, self.hist = d, {}, {}, {}, {}
 
     # —— loops ——
     async def ticks(self) -> None:
@@ -614,23 +722,29 @@ class Hub:
             await self.nap(15 if market_open() else 60)
 
     async def oi(self) -> None:
-        sig = None
+        sig, first = None, True
         while True:
             self.new_day()
             try:
                 day = last_day()
                 new = await asyncio.to_thread(self.log.poll, day)
-                if self.clients:
+                if first:                                    # the server has just started: that is history, not news
+                    first, new = False, []
+                if new:
                     for f in new[-5:]:
                         if f["kind"] == "skip" or not market_open() or day != self.day or not self.recent(f["time"]):
                             continue
                         bought = "✓ BUY" in f.get("status", "")
                         if f["kind"] == "signal":
-                            await self.alert(f"sig|{f['time']}|{f['title']}", 2 if bought else 1,
-                                             ("Bought " if bought else "Signal, not bought: ") + f["title"],
-                                             f"₹{f['prem']:g} · " + (f.get("status") or f["text"]))
+                            job = self.backup(f"sig|{f['time']}|{f['title']}", 2 if bought else 1,
+                                              ("Bought " if bought else "Signal, not bought: ") + f["title"],
+                                              f"₹{f['prem']:g} · " + (f.get("status") or f["text"]), f["sym"], f["side"],
+                                              "BUY" if bought else "NOT BOUGHT")
                         else:
-                            await self.alert(f"exit|{f['time']}|{f['title']}", 2, f["title"], f["text"])
+                            job = self.backup(f"exit|{f['time']}|{f['title']}", 2, f["title"], f["text"], f["sym"], f["side"], "SELL")
+                        t = asyncio.create_task(job)
+                        self.jobs.add(t)
+                        t.add_done_callback(self.jobs.discard)
                 rows = {n: oi_rows(day, n) for n in ("NIFTY", "SENSEX")}
                 s = (day, *(len(v) for v in rows.values()), len(self.log.feed), json.dumps(self.log.feed[-1:]))
                 if s != sig:
@@ -812,7 +926,7 @@ async def health(_):
 @contextlib.asynccontextmanager
 async def life(_):
     key()
-    tasks = [asyncio.create_task(f()) for f in (HUB.ticks, HUB.quotes, HUB.oi, HUB.positions, HUB.bots, HUB.plans)]
+    tasks = [asyncio.create_task(f()) for f in (HUB.ticks, HUB.quotes, HUB.oi, HUB.positions, HUB.bots, HUB.plans, HUB.pushes)]
     yield
     for t in tasks:
         t.cancel()

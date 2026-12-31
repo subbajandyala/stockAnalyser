@@ -23,9 +23,11 @@ window.startDemo = function (emit) {
   const levels = { NIFTY: [[r(n - 31), 'Pivot'], [r(n - 78), 'S1'], [r(n + 42), 'R1'], [step(n, 100, 2), 'CE wall']],
     SENSEX: [[r(x - 96), 'Pivot'], [r(x - 240), 'S1'], [r(x + 130), 'R1'], [step(x, 500, 2), 'CE wall']] };
   emit('hello', { version: 'demo', alerts: [
-    { id: 'a', time: '10:41', sev: 1, title: 'Signal, not bought: NIFTY 25200 PE', text: '₹118.4 · no order — funds ₹2,150 < 1 lot' },
-    { id: 'b', time: '11:12', sev: 2, title: 'Bought SENSEX 82100 CE', text: '₹412 · order ✓ BUY 2 lots (40) @ ₹412.5' },
-    { id: 'c', time: '11:29', sev: 3, title: 'NIFTY DEMO 25300 CE', text: 'no stop loss' }] });
+    { id: 'z', ts: 1, day, time: '09:58', sev: 1, bot: 'Hammer scan', label: 'WAIT', group: 'wait', side: '', title: 'Top: DEMOSTOCK, 15m AROON Down 92.9', text: '3 Nifty 500 stocks near the day high' },
+    { id: 'a', ts: 2, day, time: '10:41', sev: 1, bot: 'OI bot', label: 'NOT BOUGHT', group: 'wait', side: 'PE', title: 'NOT BOUGHT — NIFTY PE signal', text: 'BUY PE — NIFTY 25200 PE @ ₹118.4\nno order — funds ₹2,150 < 1 lot' },
+    { id: 'b', ts: 3, day, time: '11:12', sev: 2, bot: 'OI bot', label: 'BUY', group: 'buy', side: 'CE', title: 'SENSEX BUY CE — candle + OI', text: 'BUY CE — SENSEX 82100 CE @ ₹412\nwhy: Strong bull candle 11:09 (1.6× normal)\nstop: premium ₹371 (−10%)\norder ✓ BUY 2 lots (40) @ ₹412.5' },
+    { id: 'd', ts: 4, day, time: '11:21', sev: 2, bot: 'OI bot', label: 'SELL', group: 'sell', side: 'CE', title: 'LOT 1 SENSEX CE — +8% · 1 of 2 lots', text: 'entry 11:12 ₹412.5 → now ₹446 (+8%)\nwhy: premium up 8%\norder ✓ SELL 20 @ ₹445.6' },
+    { id: 'c', ts: 5, day, time: '11:29', sev: 3, bot: 'Terminal', label: 'CHECK', group: 'check', side: '', title: 'NIFTY DEMO 25300 CE', text: 'no stop loss' }] });
   emit('oi', { day, today: true, rows, levels, walls: { NIFTY: [step(n, 100, 2), step(n, 100, -1)], SENSEX: [step(x, 500, 2), step(x, 500, -1)] },
     bias: { NIFTY: { bias: 'NEUTRAL', diff: 4 }, SENSEX: { bias: 'BULLISH', diff: 23 } } });
   emit('feed', [
