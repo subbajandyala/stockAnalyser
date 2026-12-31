@@ -343,6 +343,9 @@ def build_positions(net: list, orders: list, gtts: list, funds: float | None, pe
 
 # ───────────────────────── bots ─────────────────────────
 
+OFF = {"agent", "cpr", "hammer"}   # switched off by the user on 31 Dec 2026; remove an id here when its bot is started again
+
+
 def bot_list(now: dt.datetime) -> list:
     e = read_env(ROOT / ".env")
     pe = {**read_env(PULSE / ".env"), **read_env(PULSE / ".env.local")}
@@ -370,6 +373,8 @@ def bot_list(now: dt.datetime) -> list:
             state = "ok" if limit and age <= limit else "idle"
         else:
             state = "ok" if limit == 0 or age <= limit else "late"
+        if bid in OFF:
+            state, what = "idle", "Switched off"
         out.append({"id": bid, "name": name, "what": what, "state": state, "orders": orders,
                     "age": None if age is None else round(age, 1)})
     return out
