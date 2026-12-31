@@ -71,3 +71,6 @@ input[type=text],input[type=password]{font:14px var(--num);background:#0b0e12;co
 .al p{margin:2px 0 0;color:#b4bdc7;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.al.open p{-webkit-line-clamp:unset}
 .tag{justify-self:start;align-self:start;font-size:12px;font-weight:600;padding:1px 8px;border-radius:4px;background:#28313b;color:#b9c3ce;white-space:nowrap}
 .tag.buy{background:#1c6b49;color:#eafff5}.tag.sell{background:#93342f;color:#fff0ef}.tag.wait{background:#5c4418;color:#ffe3b0}.tag.check{background:#e9a53a;color:#201500}
+.info{font-size:13px;color:var(--mut);height:20px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.info b{color:var(--ink);font-weight:600}
+.sidenote{color:var(--mut);font-size:12.5px;margin:8px 0 6px}
+.item.pick{cursor:pointer}.item .uses{color:#ffd54a}

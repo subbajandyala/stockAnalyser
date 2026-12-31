@@ -93,6 +93,13 @@ class Tests(unittest.TestCase):
         self.assertEqual(S.expiry_of("NIFTY2710525200PE", d), dt.date(2027, 1, 5))
         self.assertEqual(S.expiry_of("NIFTY26O0625200PE", d), dt.date(2026, 10, 6))
         self.assertIsNone(S.expiry_of("SENSEX26DEC82500CE", d))
+        p = T / "r/data/oitrend"
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "instr_2026-12-31.json").write_text(json.dumps(
+            {"_fut": {}, "_v": 2, "SENSEX": {"2026-12-31": [{"ts": "SENSEX26DEC82500CE"}]}}))
+        S._expiry_cache.clear()
+        self.assertEqual(S.expiry_of("SENSEX26DEC82500CE", d), dt.date(2026, 12, 31))
+        S._expiry_cache.clear()
 
     def test_stop_resume(self):
         env, pl = T / "r" / ".env", T / "p" / ".env.local"

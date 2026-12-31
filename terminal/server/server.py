@@ -33,7 +33,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 ROOT = pathlib.Path(os.environ.get("MPT_ROOT", "/root/stockAnalyser"))
 PULSE = pathlib.Path(os.environ.get("MPT_PULSE", "/root/pulse"))
@@ -244,7 +244,7 @@ def expiry_of(ts: str, today: dt.date) -> dt.date | None:
         if files:
             with contextlib.suppress(Exception):
                 for name, exps in json.loads(files[-1].read_text()).items():
-                    if name != "_fut":
+                    if isinstance(exps, dict) and name != "_fut":           # "_v" is a number
                         for x, legs in exps.items():
                             for leg in legs:
                                 _expiry_cache[leg["ts"]] = dt.date.fromisoformat(x)
@@ -424,6 +424,96 @@ def bot_rules() -> dict:
     return _rules
 
 
+PATTERNS = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "pattern_bot.py"
+_pat: dict = {}
+
+
+def pattern_rules() -> dict:
+    """The candle and chart pattern rules of the user's own pattern_bot.py. The bot itself is not started."""
+    if not _pat:
+        want = {"parts", "avg_range", "trend_before", "candle_patterns", "swings", "at", "chart_patterns"}
+        body = [n for n in ast.parse(PATTERNS.read_text(encoding="utf-8")).body if isinstance(n, ast.FunctionDef) and n.name in want]
+        ns: dict = {"cfg": lambda e, k, d: float(e.get(k) or d)}
+        exec(compile(ast.fix_missing_locations(ast.Module([ast.ImportFrom("__future__", [ast.alias("annotations")], 0), *body], [])),
+                     str(PATTERNS), "exec"), ns)
+        _pat.update(ns)
+    return _pat
+
+
+def pattern_lines(b: list, i: int, key: tuple) -> list:
+    """The lines of a chart pattern: [[t1, v1, t2, v2], …]."""
+    P, hi, lo = pattern_rules(), (lambda j: (j, b[j]["high"])), (lambda j: (j, b[j]["low"]))
+    seg = lambda p, q: [b[p[0]]["t"], round(p[1], 2), b[q[0]]["t"], round(q[1], 2)]                 # noqa: E731
+    if key[0] in ("DT", "DB"):
+        top, neck = (hi, min) if key[0] == "DT" else (lo, max)
+        f = lo if key[0] == "DT" else hi
+        m = neck((f(j) for j in range(key[1] + 1, key[2])), key=lambda x: x[1])
+        return [seg(top(key[1]), top(key[2])), seg(m, (i, m[1]))]
+    if key[0] in ("HS", "IHS"):
+        top, neck, f = (hi, min, lo) if key[0] == "HS" else (lo, max, hi)
+        _, a, h, d = key
+        n1, n2 = (neck((f(j) for j in range(x + 1, y)), key=lambda q: q[1]) for x, y in ((a, h), (h, d)))
+        return [seg(top(a), top(h)), seg(top(h), top(d)), seg(n1, (i, P["at"](n1, n2, i)))]
+    _, h1, h2, l1, l2, _ = key
+    return [seg(hi(h1), (i, P["at"](hi(h1), hi(h2), i))), seg(lo(l1), (i, P["at"](lo(l1), lo(l2), i)))]
+
+
+def marks(rows: list, tf: int, upto: int, e: dict, cache: dict) -> list:
+    """Patterns on the closed tf-minute candles of the last two days. rows = [[epoch, o, h, l, c]], upto = epoch now."""
+    P, by = pattern_rules(), {}
+    for t, o, h, lo, c in rows:
+        k = t - t % (tf * 60)
+        x = by.get(k)
+        by[k] = {"t": k, "open": o, "high": h, "low": lo, "close": c} if not x else \
+            dict(x, high=max(x["high"], h), low=min(x["low"], lo), close=c)
+    b = [by[k] for k in sorted(by) if k + tf * 60 <= upto]
+    days = sorted({x["t"] // 86400 for x in b})[-2:]
+    lo_m, hi_m = float(e.get("OITR_CANDLE_MIN") or 1.2), float(e.get("OITR_CANDLE_MAX") or 2)
+    out, seen, last_turn = [], set(), {}
+    for i in range(6, len(b)):
+        if b[i]["t"] // 86400 not in days:
+            continue
+        key = (tf, b[i]["t"], tuple(b[i].values()))
+        if key not in cache:
+            j0 = max(0, i - 70)
+            w, wi = b[j0:i + 1], i - j0
+            found = [(n, s, "", None) for n, s, _ in P["candle_patterns"](w, wi)]
+            for n, s, d, k in P["chart_patterns"](w, wi, {}):
+                found.append((n, s, d, (json.dumps([k[0], *(w[x]["t"] if isinstance(x, int) else x for x in k[1:])]),
+                                        pattern_lines(w, wi, k))))
+            bot = None
+            if tf == 3:
+                d = dt.datetime.fromtimestamp(b[i]["t"], dt.timezone.utc).replace(tzinfo=None)
+                bars = [(dt.datetime.fromtimestamp(r[0], dt.timezone.utc).replace(tzinfo=None), *r[1:5]) for r in rows
+                        if r[0] < b[i]["t"] + 180]
+                bot = bot_rules()["candle3"](bars, d.date(), d.hour * 60 + d.minute + 2)
+            cache[key] = (found, bot)
+        found, bot = cache[key]
+        m = {"t": b[i]["t"], "names": [], "side": "neutral", "bot": False, "note": "", "lines": []}
+        for n, s, d, ch in found:
+            if n in ("V-bottom", "Spike top"):                       # one mark per turn
+                prev, last_turn[n] = last_turn.get(n, 0), b[i]["t"]
+                if b[i]["t"] - prev <= 3 * tf * 60:
+                    continue
+            if ch:
+                if ch[0] in seen:
+                    continue
+                seen.add(ch[0])
+                m["lines"] += ch[1]
+                m["note"] = d
+            m["names"].append(n)
+            m["side"] = s if s != "neutral" else m["side"]
+        if bot and bot["side"]:
+            if bot["label"] not in m["names"]:
+                m["names"].insert(0, bot["label"])
+            m["bot"] = lo_m <= bot["mult"] < hi_m
+            m["side"] = "bull" if bot["side"] == "CE" else "bear"
+            m["size"] = round(bot["mult"], 1)
+        if m["names"]:
+            out.append(m)
+    return out
+
+
 def plan(sym: str, now: dt.datetime, bars: list, rows: list, walls: list | None, feed: list, e: dict) -> dict:
     """The bot's three checks for one index in plain words. bars = [(datetime, o, h, l, c)], rows = oi_rows()."""
     R = bot_rules()
@@ -578,7 +668,9 @@ class Hub:
         self.hist: dict = {}
         self.live: dict = {}
         self.jobs: set = set()
+        self.pat_cache: dict = {}
         self.asked: dict = {}
+        self.mark_sig: list | None = None
         self.day = ""
         self.fail: list = []
         self.wake = asyncio.Event()
@@ -849,6 +941,20 @@ class Hub:
                 out = {"err": str(ex)[:160]}
             if out != self.last.get("plan"):
                 await self.send("plan", out)
+            try:
+                sig = [(n, h[1][-1][0], len(h[1])) for n, h in self.hist.items() if h[1]]
+                if sig != self.mark_sig:
+                    self.mark_sig, up = sig, int(now.replace(tzinfo=dt.timezone.utc).timestamp())
+                    await self.send("marks", await asyncio.to_thread(self.all_marks, up))
+            except Exception as ex:
+                print("marks:", repr(ex)[:200], flush=True)
+
+    def all_marks(self, up: int) -> dict:
+        e = read_env(ROOT / ".env")
+        if sum(map(len, self.pat_cache.values())) > 9000:
+            self.pat_cache.clear()
+        return {n: {str(tf): marks([r for r in h[1] if r[0] < up - up % 60], tf, up, e, self.pat_cache.setdefault(n, {}))
+                    for tf in (3, 5, 15)} for n, h in list(self.hist.items())}
 
     async def candles(self, sym: str, keep: float | None = None) -> dict:
         t, rows = self.hist.get(sym, (0, []))

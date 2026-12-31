@@ -15,7 +15,7 @@ const until = async (f, what) => { for (let i = 0; i < 80; i++) { if (await f())
     assert.ok(await w.evaluate(() => document.documentElement.scrollWidth <= innerWidth), n + ' is wider than the window');
     await w.screenshot({ path: path.join(shots, id + '.png') });
   }
-  await w.click('nav button:has-text("OI + Chart")'); await w.click('.card[data-sym=NIFTY]'); await w.waitForTimeout(700); assert.match(await w.textContent('#sighead'), /NIFTY, 3-minute/); assert.equal(await w.locator('.step').count(), 6);
+  await w.click('nav button:has-text("OI + Chart")'); await w.click('.card[data-sym=NIFTY]'); await w.waitForTimeout(700); assert.match(await w.textContent('#sighead'), /NIFTY, 3-minute/); assert.ok(await w.locator('#sigfeed .pick').count() > 3); await w.locator('#sigfeed .pick').nth(2).click(); await w.waitForTimeout(400); assert.match(await w.textContent('#info2'), /Latest/); await w.click('#pats2 button:has-text("Bot")'); await w.waitForTimeout(300); await w.click('#pats2 button:has-text("Off")'); await w.waitForTimeout(300); await w.click('#pats2 button:has-text("All")'); await w.waitForTimeout(400); assert.equal(await w.locator('.step').count(), 6);
   await w.screenshot({ path: path.join(shots, 'sig2.png') });
   await w.click('#stop'); await w.screenshot({ path: path.join(shots, 'stop.png') });
   await w.click('dialog .danger'); await w.waitForSelector('dialog:has-text("no new buys")'); await w.click('dialog button');
@@ -27,7 +27,8 @@ const until = async (f, what) => { for (let i = 0; i < 80; i++) { if (await f())
     if ('key' in m) { if (m.key !== 'right') { say('denied', {}); return c.close(); }
       say('hello', { version: 't', alerts: [] }); say('bots', [{ id: 'oi', name: 'OI bot', what: '', state: 'ok', orders: 'on', age: 0 }]);
       say('tick', { px: { NIFTY: { ltp: 25001, prev: 24900 } }, feed: true, open: true, now: '10:00:05', min: '2026-01-15T10:00' }); }
-    if (m.op === 'candles') say('candles', { sym: m.sym, rows: [[1768470900, 10, 12, 9, 11]] });
+    if (m.op === 'candles') { say('candles', { sym: m.sym, rows: Array.from({ length: 60 }, (_, i) => [1768468500 + i * 60, 10, 12, 9, 11]) });
+      say('marks', { [m.sym]: { 3: [{ t: 1768471200, names: ['Double top'], side: 'bear', bot: false, note: 'neckline broken', lines: [[1768468680, 12, 1768470300, 12], [1768469400, 9, 1768471200, 9]] }], 5: [], 15: [] } }); }
     if (m.op === 'stop_all') say('did', ['OI bot: no new buys']);
   }));
   await new Promise((r) => srv.on('listening', r)); const host = '127.0.0.1:' + srv.address().port;
@@ -39,6 +40,7 @@ const until = async (f, what) => { for (let i = 0; i < 80; i++) { if (await f())
   const saved = fs.readFileSync(path.join(dir, 'connection.json'), 'utf8'); assert.ok(!saved.includes('right'), 'key is stored in plain text');
   say('alert', { id: '1', ts: Math.floor(Date.now() / 1000), time: '10:00', sev: 3, title: 'No stop <img src=x>', text: 'test' }); await w.waitForSelector('#alerts b:has-text("No stop <img src=x>")');
   await w.waitForSelector('nav .new:has-text("1 new")'); say('alert', { id: '2', ts: Math.floor(Date.now() / 1000) + 5, day: '2026-01-15', time: '10:01', sev: 2, bot: 'OI bot', label: 'BUY', group: 'buy', side: 'CE', title: 'NIFTY BUY CE', text: 'x' }); await w.waitForSelector('nav .new:has-text("2 new")');
+  await w.click('nav button:has-text("OI + Chart")'); await w.waitForSelector('#sigfeed b:has-text("Double top")'); await w.waitForTimeout(500);
   await w.click('nav button:has-text("Alerts")'); assert.equal(await w.locator('nav .new').count(), 0); assert.equal(await w.locator('.al.new').count(), 2); assert.equal(await w.locator('.al .tag').first().textContent(), 'BUY CE');
   assert.ok(!got.some((m) => m.op === 'stop_all')); await w.click('#stop'); await w.click('dialog .danger'); await w.waitForSelector('dialog:has-text("OI bot: no new buys")');
   assert.equal(got.filter((m) => m.op === 'stop_all').length, 1); await w.click('dialog button');

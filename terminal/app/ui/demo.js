@@ -52,6 +52,25 @@ window.startDemo = function (emit) {
     SENSEX: agree ? { state: 'CE', head: 'Bullish: candle and OI agree', text: 'This is the setup for a call (CE) buy.', steps: [{ ok: true, text: 'Strong bull candle at 11:36, 1.5× normal size' }, { ok: true, text: 'Bullish: bullish +21,400, bearish +3,100 lots in 3 min' }, { ok: true, text: `Call wall ${num(step(x, 500, 2))} is ${num(step(x, 500, 2) - x)} points away` }] }
       : { state: 'wait', head: 'Waiting for a strong candle', text: 'OI is bullish. A strong bull candle would complete the signal.', steps: [{ ok: null, text: 'No strong candle yet. The 11:36 candle is 0.7× normal size' }, { ok: true, text: 'Bullish: bullish +21,400, bearish +3,100 lots in 3 min' }, { ok: true, text: `Call wall ${num(step(x, 500, 2))} is ${num(step(x, 500, 2) - x)} points away` }] },
     NIFTY: { state: 'wait', head: 'Candle is bearish, OI does not agree', text: 'OI is not clear, so the bot stays out.', steps: [{ ok: true, text: 'Strong bear candle at 11:36, 1.3× normal size' }, { ok: false, text: 'Not clear: bullish +9,800, bearish +12,300 lots in 3 min' }, { ok: true, text: `Put wall ${num(step(n, 100, -1))} is ${num(n - step(n, 100, -1))} points away` }] } });
+  const marks = {};
+  for (const s in hist) {
+    marks[s] = {};
+    for (const tf of [3, 5, 15]) {
+      const b = agg(hist[s], tf).slice(0, -1), out = [];
+      for (let k = 6; k < b.length; k++) {
+        const c = b[k], p = b[k - 1], r = c.high - c.low, d = c.close - c.open, avg = b.slice(k - 6, k).reduce((a, q) => a + q.high - q.low, 0) / 6, m = { t: c.time, names: [], side: d > 0 ? 'bull' : 'bear', bot: false, note: '', lines: [], size: Math.round(r / avg * 10) / 10 };
+        const g = d > 0 ? p.close < p.open && c.close > p.open : p.close > p.open && c.close < p.open;
+        if (g && Math.abs(d) > 0.5 * r) m.names.push(d > 0 ? 'Bullish engulfing' : 'Bearish engulfing');
+        else if (Math.abs(d) < 0.1 * r) { m.names.push('Doji'); m.side = 'neutral'; }
+        else if (Math.min(c.open, c.close) - c.low > 1.6 * Math.abs(d)) { m.names.push('Hammer'); m.side = 'bull'; }
+        else if (Math.abs(d) > 0.7 * r && r > 1.15 * avg) m.names.push(d > 0 ? 'Strong bull candle' : 'Strong bear candle');
+        if (tf === 3 && r > 1.15 * avg && r < 2 * avg && /ngulf|Strong/.test(m.names[0] || '')) m.bot = true;
+        if (m.names.length) out.push(m);
+      }
+      marks[s][tf] = out;
+    }
+  }
+  emit('marks', marks);
   const tick = () => {
     if (i % 10 === 0) plan(i % 20 === 0);
     for (const s in spots) spots[s] += rnd() * base[s][1] * 0.4;
