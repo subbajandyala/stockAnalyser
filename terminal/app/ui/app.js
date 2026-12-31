@@ -13,14 +13,16 @@ let link = null, retry = null, retryMs = 1000, askedStop = false;
 
 // ── navigation ──
 const PAGES = [['desk', 'Live desk'], ['sig', 'OI + Chart'], ['al', 'Alerts'], ['pos', 'Positions'], ['oi', 'OI live'], ['bots', 'Bots'], ['set', 'Settings']];
+// View edition (S.cfg.view): the same screens without positions, bots, alerts or buttons; data comes from the user's own Kite key.
+const VIEW = ['desk', 'sig', 'oi', 'set'], TITLE = () => S.cfg.view ? 'MarketPulse View' : 'MarketPulse Terminal';
 const unread = () => S.demo && !S.alerts.length ? 0 : S.alerts.filter((a) => (a.ts || 0) > S.seen).length;
 function visit() { S.newFrom = S.newFrom || S.seen; S.seen = Math.max(S.seen, ...S.alerts.map((a) => a.ts || 0)); if (!S.demo) localStorage.seen = S.seen; }
 function go(p) { if (p === 'al' && S.page !== 'al') { S.newFrom = 0; visit(); }
   S.page = p; document.querySelectorAll('.page').forEach((x) => x.classList.toggle('on', x.id === 'p-' + p)); nav(); render(); }
 function nav() {
   const n = S.pos ? S.pos.rows.filter((r) => r.warn.some((w) => w[1] >= 3)).length : 0;
-  const u = unread(); document.title = (u ? `(${u} new) ` : '') + 'MarketPulse Terminal';
-  fill($('nav'), ...PAGES.map(([id, name]) => { const b = el('button', S.page === id ? 'on' : '', name); if (id === 'pos' && n) b.append(el('span', 'badge', String(n))); if (id === 'al' && u) b.append(el('span', 'badge new', (u > 99 ? '99+' : u) + ' new')); b.onclick = () => go(id); return b; }));
+  const u = unread(); document.title = (u ? `(${u} new) ` : '') + TITLE();
+  fill($('nav'), ...PAGES.filter(([id]) => !S.cfg.view || VIEW.includes(id)).map(([id, name]) => { const b = el('button', S.page === id ? 'on' : '', name); if (id === 'pos' && n) b.append(el('span', 'badge', String(n))); if (id === 'al' && u) b.append(el('span', 'badge new', (u > 99 ? '99+' : u) + ' new')); b.onclick = () => go(id); return b; }));
 }
 const seg = (node, list, cur, set) => fill(node, ...list.map(([v, t]) => { const b = el('button', v === cur ? 'on' : '', t); b.onclick = () => set(v); return b; }));
 
@@ -29,6 +31,7 @@ function setConn(c, text) { S.conn = c; const n = $('conn'); n.className = 'conn
 function disconnect() { clearTimeout(retry); if (link) { const l = link; link = null; l.close(); } }
 function connect() {
   disconnect(); if (S.demo) S.seen = +localStorage.seen || 0; S.demo = false;
+  if (S.cfg.view) return connectView();
   const { host, key } = S.cfg;
   if (!host || !key) { setConn('off', 'Not connected'); go('set'); return; }
   setConn('wait', 'Connecting');
@@ -45,13 +48,27 @@ function connect() {
     setConn('bad', 'No connection, trying again'); banner(); retry = setTimeout(connect, retryMs); retryMs = Math.min(retryMs * 2, 15000);
   };
 }
+function connectView() {
+  link = { send: (m) => { if (m.op === 'candles') desk.ask(m.sym); return true; }, close: () => desk.stop() };
+  Object.assign(S, { candles: {}, marks: {}, oi: null, tick: null, err: {}, plan: null }); sgFit = ''; setConn('wait', 'Connecting'); desk.start(); render(); setPage();
+}
+let asked = false;
+function viewConn(d) {
+  if (S.demo) return;
+  const was = S.conn; setConn(d.c === 'login' || d.c === 'setup' ? 'bad' : d.c, d.text); S.need = d.c === 'login' || d.c === 'setup' ? d.c : '';
+  if (S.need) { asked = false; go('set'); setPage(); } else if (d.c === 'ok' && (!asked || was !== 'ok')) { if (!asked && S.page === 'set') go('desk'); asked = true; askCandles(); }
+  banner();
+}
 function demo() { disconnect(); Object.assign(S, { demo: true, alerts: [], candles: {}, err: {}, plan: null, seen: 1, newFrom: 0 }); setConn('demo', 'Demo, made-up numbers'); link = { send: () => {}, close: () => {} }; const l = startDemo(on); link = l; askCandles(); go('desk'); }
 
 // ── messages ──
 function on(t, d) {
-  if (t === 'hello') { S.alerts = d.alerts || []; S.err = {}; askCandles(); renderAlerts(); if (S.page === 'al') { visit(); alertsPage(); } nav(); }
+  if (S.cfg.view && ['alert', 'feed', 'plan', 'pos', 'pos_err', 'bots', 'did'].includes(t)) return;                 // the demo sends these too
+  if (t === 'conn') viewConn(d);
+  else if (t === 'load') { S.load = d.done < d.of ? `Loading today's ${d.sym} OI, ${Math.round(d.done / d.of * 100)}%` : ''; if (S.page === 'desk') dirPanel(); if (S.page === 'oi') oiPage(); }
+  else if (t === 'hello') { S.alerts = d.alerts || []; S.err = {}; askCandles(); renderAlerts(); if (S.page === 'al') { visit(); alertsPage(); } nav(); }
   else if (t === 'tick') { S.tick = d; header(); liveBar(); if (S.page === 'desk') dirPanel(); }
-  else if (t === 'marks') { S.marks = d; if (S.page === 'desk') drawChart(false); if (S.page === 'sig') sigPage(); }
+  else if (t === 'marks') { S.marks = d; if (S.cfg.view) for (const x of Object.values(d)) for (const l of Object.values(x)) l.forEach((m) => { m.bot = false; }); if (S.page === 'desk') drawChart(false); if (S.page === 'sig') sigPage(); }
   else if (t === 'plan') { S.plan = d; if (S.page === 'sig') cards(); }
   else if (t === 'oi') { S.oi = d; if (S.page === 'sig') sigPage(); if (S.page === 'oi') oiPage(); if (S.page === 'desk') { dirPanel(); levelLines(); } }
   else if (t === 'feed') { S.feed = d; if (S.page === 'bots') botsPage(); if (S.page === 'sig') sigPage(); }
@@ -66,7 +83,7 @@ function on(t, d) {
 }
 function banner() {
   const b = $('banner'), m = [];
-  if (!S.demo && S.conn === 'bad' && S.tick) m.push('No connection. The numbers on screen are old.');
+  if (!S.demo && S.conn === 'bad' && S.tick) m.push(S.need === 'login' ? 'Log in to Kite to continue. The numbers on screen are old.' : 'No connection. The numbers on screen are old.');
   else {
     if (S.err.pos) m.push('Positions are not updating: ' + S.err.pos);
     if (S.tick && S.tick.open && !S.tick.feed) m.push('The live price feed has stopped. Prices may be up to 15 seconds old.');
@@ -162,7 +179,7 @@ function patInfo(node, sym, tf, time) {
   if (!m) return fill(node, el('span', '', time ? `${hhmm(time)}: no pattern` : 'No pattern yet'));
   fill(node, el('span', '', `${time ? '' : 'Latest: '}${hhmm(m.t)} `), el('b', '', m.names.join(' + ')), el('span', '', `. ${mean(m.names[0])}${m.bot ? ' The bot trades this if OI agrees.' : ''}`));
 }
-const patSeg = (id) => seg($(id), [['all', 'All'], ['bot', "Bot's"], ['off', 'Off']], S.pat, (v) => { S.pat = v; localStorage.pat = v; render(); });
+const patSeg = (id) => seg($(id), [['all', S.cfg.view ? 'On' : 'All'], ...(S.cfg.view ? [] : [['bot', "Bot's"]]), ['off', 'Off']], S.pat, (v) => { S.pat = v; localStorage.pat = v; render(); });
 const onZoom = (ch, f) => { let old = 0; ch.timeScale().subscribeVisibleLogicalRangeChange(() => { const g = (ch.timeScale().options() || {}).barSpacing; if (Math.abs(g - old) < 0.3) return; old = g; clearTimeout(zoomT); zoomT = setTimeout(() => f() && f()(), 120); }); };
 const hover = (ch, id, at) => ch.subscribeCrosshairMove((p) => { const [s, tf] = at(); patInfo($(id), s, tf, p.time); });
 
@@ -199,6 +216,7 @@ function levelLines() {
 
 // ── live desk panels ──
 function attn() {
+  if (S.cfg.view) return;
   const n = $('attn'), d = S.pos; if (!d) { fill(n, el('h2', '', 'My positions'), el('div', 'empty', S.err.pos ? 'Not available: ' + S.err.pos : 'Waiting for Kite.')); return; }
   const open = d.rows.filter((r) => r.qty);
   fill(n, el('h2', '', 'My positions'), ...(open.length ? open.slice(0, 4).map((r) => el('div', 'attn-row', el('div', '', el('b', '', r.ts), el('span', 'n ' + tone(r.pnl), sgn(r.pnl, (v) => '₹' + num(v)))),
@@ -214,7 +232,7 @@ function delta(rows, win) {
 const sayTone = (s) => /^bull/i.test(s) ? 'up' : /^bear/i.test(s) ? 'dn' : 'mut';
 const cap = (s) => s ? s[0] + s.slice(1).toLowerCase() : '–';
 function dirPanel() {
-  const n = $('oidir'), o = S.oi; if (!o) { fill(n, el('h2', '', 'OI direction'), el('div', 'empty', 'Waiting for the OI bot.')); return; }
+  const n = $('oidir'), o = S.oi; if (!o) { fill(n, el('h2', '', 'OI direction'), el('div', 'empty', S.cfg.view ? S.load || 'Waiting for Kite.' : 'Waiting for the OI bot.')); return; }
   const g = el('div', 'dir', el('span'), el('span', '', 'NIFTY'), el('span', '', 'SENSEX'));
   const row = (name, f) => { g.append(el('span', '', name), ...['NIFTY', 'SENSEX'].map((s) => { const v = f(s, o.rows[s] || []); return el('b', sayTone(v), v); })); };
   row('3 min', (s, r) => (delta(r, 3) || { say: '–' }).say); row('15 min', (s, r) => (delta(r, 15) || { say: '–' }).say); row('Day', (s) => cap((o.bias[s] || {}).bias)); row('Walls', (s) => o.walls[s] ? `${num(o.walls[s][1])} – ${num(o.walls[s][0])}` : '–');
@@ -225,6 +243,7 @@ function dirPanel() {
 let sgc, sgs, sgh, sgLines = [], sgFit = '';
 const MARK = { true: ['up', '✓'], false: ['dn', '✕'], null: ['mut', '…'] };
 function cards() {
+  if (S.cfg.view) { fill($('cards'), ...['SENSEX', 'NIFTY'].map((s) => { const d = delta((S.oi && S.oi.rows[s]) || [], 3), c = el('button', 'card' + (s === S.sigsym ? ' on' : ''), el('div', 'top', el('span', '', s), el('span', 'n', S.tick && S.tick.px[s] ? num(S.tick.px[s].ltp, 1) : '–')), el('h1', d ? sayTone(d.say) : 'mut', d ? `OI: ${d.say.toLowerCase()}` : 'OI: –'), el('p', '', d ? `Last 3 minutes: bullish ${lakh(d.bull)}, bearish ${lakh(d.bear)}` : S.load || 'Needs a few minutes of data')); c.dataset.sym = s; c.onclick = () => { S.sigsym = s; sigPage(); if (!S.candles[s]) askCandles(); }; return c; })); return; }
   const p = S.plan || {};
   fill($('cards'), ...['SENSEX', 'NIFTY'].map((s) => {
     const x = p[s], px = S.tick && S.tick.px[s] ? num(S.tick.px[s].ltp, 1) : '–', c = el('button', 'card' + (s === S.sigsym ? ' on' : ''), el('div', 'top', el('span', '', s), el('span', 'n', px)));
@@ -257,8 +276,8 @@ function sigPage() {
   pat2 = patLines(sgc, pat2, s, 3, have);
   sigMarks = () => bars3.length && sgs.setMarkers([...patMarks(s, 3, have, sgc, bars3), ...(!o ? [] : mine.filter((f) => f.kind === 'signal' && have.has(at(f.time))).map((f) => ({ time: at(f.time), position: f.side === 'CE' ? 'belowBar' : 'aboveBar', shape: f.side === 'CE' ? 'arrowUp' : 'arrowDown', size: 1.6, color: f.side === 'CE' ? '#35b57c' : '#e5605a', text: f.side + (/✓ BUY/.test(f.status) ? ' bought' : ' signal') })))].sort((a, b) => a.time - b.time)); sigMarks();
   if (bars3.length && sgFit !== s) { sgFit = s; sgc.timeScale().setVisibleLogicalRange({ from: bars3.length - 80, to: bars3.length + 4 }); }
-  seg($('sidetab'), [['pat', 'Patterns'], ['bot', 'What the bot did']], S.side, (v) => { S.side = v; sigPage(); });
-  $('sidenote').textContent = S.side === 'pat' ? 'A pattern alone was right only about half the time in an 81-day test. Yellow ones are traded only if OI agrees.' : `${s}${o && !o.today ? `, ${o.day}` : ', today'}`;
+  if (S.cfg.view) S.side = 'pat'; else seg($('sidetab'), [['pat', 'Patterns'], ['bot', 'What the bot did']], S.side, (v) => { S.side = v; sigPage(); });
+  $('sidenote').textContent = S.side === 'pat' ? 'A pattern alone was right only about half the time in an 81-day test.' + (S.cfg.view ? ' This is not advice.' : ' Yellow ones are traded only if OI agrees.') : `${s}${o && !o.today ? `, ${o.day}` : ', today'}`;
   if (S.side === 'pat') {
     const list = ((S.marks[s] || {})[3] || []).filter((m) => S.pat !== 'bot' || m.bot), last = list.length ? Math.floor(list[list.length - 1].t / 86400) : 0;
     fill($('sigfeed'), ...(list.length ? list.filter((m) => Math.floor(m.t / 86400) === last && !m.names.every(isDoji)).reverse().map((m) => {
@@ -292,7 +311,7 @@ const cap1 = (s) => s[0].toUpperCase() + s.slice(1);
 // ── OI page ──
 let oic, bull, bear, spc, spl;
 function oiPage() {
-  const o = S.oi, s = S.oisym; seg($('oisyms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY']], s, (v) => { S.oisym = v; oiPage(); }); if (!o) { $('oinote').textContent = 'Waiting for the OI bot'; return; }
+  const o = S.oi, s = S.oisym; seg($('oisyms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY']], s, (v) => { S.oisym = v; oiPage(); }); if (!o) { $('oinote').textContent = S.cfg.view ? S.load || 'Waiting for Kite' : 'Waiting for the OI bot'; return; }
   const rows = o.rows[s] || [], a = rows[rows.length - 1], d3 = delta(rows, 3), d15 = delta(rows, 15), w = o.walls[s], b = o.bias[s];
   $('oinote').textContent = a ? `${o.today ? 'Last scan' : o.day + ', last scan'} ${a[0]}` : 'No scans yet today';
   const sub = (d) => d ? `bullish ${lakh(d.bull)}, bearish ${lakh(d.bear)}` : 'needs more scans', say = (d) => d ? d.say : '–';
@@ -328,12 +347,22 @@ function askStop() {
 function askResume() { dialog('Allow new buys again?', ['The OI bot will place real buy orders from its next signal.'], [['Keep stopped', ''], ['Allow new buys', 'danger', () => link && link.send({ op: 'resume_oi', confirm: 'RESUME' })]]); }
 
 // ── settings ──
+function viewSet(p) {
+  const key = el('input'), sec = el('input'), f = el('form'), save = el('button', '', 'Save'), log = el('button', 'main', 'Log in to Kite'), dm = el('button', '', 'Try the demo'), snd = el('input'), auto = el('input'); key.type = 'text'; sec.type = 'password'; key.id = 'key'; sec.id = 'secret'; log.id = 'login'; dm.id = 'demo'; log.type = dm.type = 'button'; snd.type = auto.type = 'checkbox'; key.spellcheck = false;
+  key.value = S.cfg.key || ''; sec.placeholder = S.cfg.hasSecret ? 'Saved' : ''; auto.checked = !!S.cfg.autostart; auto.onchange = () => desk.autostart(auto.checked);
+  const store = async () => { try { await desk.setCfg({ key: key.value, secret: sec.value }); S.cfg = await desk.getCfg(); sec.value = ''; sec.placeholder = S.cfg.hasSecret ? 'Saved' : ''; if (!S.cfg.key || !S.cfg.hasSecret) { tell('Not complete', 'Enter both the API key and the API secret.'); return false; } return true; } catch (x) { tell('Not saved', String(x.message || x)); return false; } };
+  f.onsubmit = async (e) => { e.preventDefault(); if (await store()) connect(); };
+  log.onclick = async () => { if (await store()) { S.demo = false; desk.login().catch((x) => tell('Kite login did not open', String(x.message || x))); } }; dm.onclick = demo;
+  f.append(el('label', '', el('span', '', 'Kite API key'), key), el('label', '', el('span', '', 'Kite API secret'), sec), el('div', 'bar', log, save, dm));
+  fill(p, el('h1', '', 'Settings'), el('div', 'panel', el('h2', '', 'Your Kite connection'), f, el('p', 'mut', 'You need your own Kite Connect app with the paid data plan. Its key and secret are on developers.kite.trade. Log in once every morning: Zerodha ends each login overnight.'), el('p', 'mut', 'This app can only read prices, charts and OI. It cannot place, change or cancel an order. Your key is stored on this computer and is sent only to Zerodha.')),
+    el('div', 'panel', el('h2', '', 'This computer'), el('label', 'chk', auto, el('div', '', 'Start with Windows')), el('p', 'mut', 'Closing the window keeps the app running next to the clock. Right-click its icon there to quit.')), el('div', 'mut', 'Version ' + (S.cfg.version || '')));
+}
 function setPage() {
-  const p = $('p-set'); if (p.childElementCount) return;
+  const p = $('p-set'); if (p.childElementCount) return; if (S.cfg.view) return viewSet(p);
   const host = el('input'), key = el('input'), snd = el('input'), auto = el('input'), f = el('form'), save = el('button', '', 'Save and connect'), dm = el('button', '', 'Try the demo'); host.type = 'text'; key.type = 'password'; snd.type = auto.type = 'checkbox'; host.id = 'host'; key.id = 'key'; dm.type = 'button'; dm.id = 'demo';
-  host.value = S.cfg.host || ''; key.value = S.cfg.key || ''; snd.checked = S.cfg.sound !== false; auto.checked = !!S.cfg.autostart; host.placeholder = '100.x.y.z'; host.spellcheck = false;
-  f.append(el('label', '', el('span', '', 'Droplet address (from Tailscale)'), host), el('label', '', el('span', '', 'Terminal key'), key), el('div', 'bar', save, dm));
-  f.onsubmit = async (e) => { e.preventDefault(); const h = host.value.trim(); if (!/^[A-Za-z0-9.-]+(:\d+)?$/.test(h)) { tell('Check the address', 'It should look like 100.101.102.103.'); return; } Object.assign(S.cfg, { host: h, key: key.value.trim() }); try { await desk.setCfg(S.cfg); } catch (x) { tell('The key was not saved', String(x.message || x)); } retryMs = 1000; connect(); if (link) go('desk'); };
+  host.value = S.cfg.host || ''; key.value = S.cfg.key || ''; snd.checked = S.cfg.sound !== false; auto.checked = !!S.cfg.autostart; host.placeholder = '127.0.0.1'; host.spellcheck = false;
+  f.append(el('label', '', el('span', '', 'Droplet address (127.0.0.1 with an SSH link)'), host), el('label', '', el('span', '', 'Terminal key'), key), el('div', 'bar', save, dm));
+  f.onsubmit = async (e) => { e.preventDefault(); const h = host.value.trim(); if (!/^[A-Za-z0-9.-]+(:\d+)?$/.test(h)) { tell('Check the address', 'It should look like 127.0.0.1.'); return; } Object.assign(S.cfg, { host: h, key: key.value.trim() }); try { await desk.setCfg(S.cfg); } catch (x) { tell('The key was not saved', String(x.message || x)); } retryMs = 1000; connect(); if (link) go('desk'); };
   dm.onclick = demo; snd.onchange = () => { S.cfg.sound = snd.checked; desk.setCfg(S.cfg).catch(() => {}); }; auto.onchange = () => desk.autostart(auto.checked);
   fill(p, el('h1', '', 'Settings'), el('div', 'panel', el('h2', '', 'Connection'), f), el('div', 'panel', el('h2', '', 'This computer'), el('label', 'chk', snd, el('div', '', 'Play a sound for important alerts')), el('label', 'chk', auto, el('div', '', 'Start with Windows')), el('p', 'mut', 'Closing the window keeps the app running next to the clock, so alerts still arrive. Right-click its icon there to quit.')), el('div', 'mut', 'Version ' + (S.cfg.version || '')));
 }
@@ -348,4 +377,4 @@ $('stop').onclick = askStop;
 window.addEventListener('focus', () => { if (S.page === 'al') { visit(); nav(); } });
 setInterval(() => { if (S.conn === 'ok' && S.tick && S.tick.open) askCandles2(); }, 120000);
 function askCandles2() { if (S.page === 'sig') return askCandles(); const keep = chart && chart.timeScale().getVisibleLogicalRange(); askCandles(); if (keep) setTimeout(() => chart.timeScale().setVisibleLogicalRange(keep), 1500); }
-desk.getCfg().then((c) => { S.cfg = c; go('desk'); if (c.demo) demo(); else connect(); });
+desk.getCfg().then((c) => { S.cfg = c; document.body.classList.toggle('view', !!c.view); if (c.view) { S.pat = S.pat === 'bot' ? 'all' : S.pat; desk.onFeed(on); } go('desk'); if (c.demo) demo(); else connect(); });

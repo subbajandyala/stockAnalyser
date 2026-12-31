@@ -1,7 +1,7 @@
 {
   "name": "marketpulse-terminal",
   "productName": "MarketPulse Terminal",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Live market desk for the MarketPulse bots",
   "author": "MarketPulse",
   "private": true,
@@ -9,7 +9,9 @@
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --win --x64 --publish never",
-    "test": "node test/e2e.js"
+    "dist:view": "electron-builder --config view.json --win --x64 --publish never",
+    "test": "node test/e2e.js",
+    "test:view": "node test/feed.js && node test/view.js"
   },
   "dependencies": { "lightweight-charts": "4.2.3" },
   "devDependencies": { "electron": "^45.8.3", "electron-builder": "^26.0.0", "playwright": "^1.50.0", "ws": "^8.18.0" },

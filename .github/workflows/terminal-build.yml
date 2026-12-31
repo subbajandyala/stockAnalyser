@@ -17,8 +17,11 @@ jobs:
         with: { node-version: 22 }
       - run: npm install --no-audit --no-fund
       - run: npm run dist
+      - run: npm run dist:view
       - name: Test the packaged app
         run: MPT_EXE="$(pwd -W)/dist/win-unpacked/MarketPulse Terminal.exe" npm test
+      - name: Test the packaged view-only app
+        run: MPT_EXE="$(pwd -W)/dist-view/win-unpacked/MarketPulse View.exe" npm run test:view
       - name: Publish
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
@@ -26,7 +29,10 @@ jobs:
           gh release create "terminal-v1.0.${{ github.run_number }}" dist/MarketPulse-Terminal-Setup-*.exe dist/SHA256.txt shots/*.png \
             --target "$GITHUB_SHA" --prerelease --title "MarketPulse Terminal 1.0 (build ${{ github.run_number }})" \
             --notes "Windows 10/11, 64-bit. Download the Setup .exe. The pictures use made-up demo numbers."
+          (cd dist-view && sha256sum MarketPulse-View-Setup-*.exe > SHA256.txt)
+          gh release create "view-v1.0.${{ github.run_number }}" dist-view/MarketPulse-View-Setup-*.exe dist-view/SHA256.txt shots-view/*.png \
+            --target "$GITHUB_SHA" --prerelease --title "MarketPulse View 1.0 (build ${{ github.run_number }})" --notes-file ../VIEW.md
       - name: Keep pictures if something failed
         if: failure()
         uses: actions/upload-artifact@v4
-        with: { name: shots, path: terminal/app/shots, if-no-files-found: ignore }
+        with: { name: shots, path: terminal/app/shots*, if-no-files-found: ignore }

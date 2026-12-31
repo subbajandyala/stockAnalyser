@@ -1,0 +1,9 @@
+{
+  "appId": "in.marketpulse.view",
+  "productName": "MarketPulse View",
+  "extraMetadata": { "name": "marketpulse-view", "productName": "MarketPulse View", "version": "1.0.0", "edition": "view", "description": "View-only market desk that uses your own Kite key" },
+  "directories": { "output": "dist-view" },
+  "files": ["main.js", "preload.js", "view/**", "ui/**", "icon.png", "node_modules/lightweight-charts/dist/lightweight-charts.standalone.production.js"],
+  "win": { "target": ["nsis"], "icon": "icon.png", "artifactName": "MarketPulse-View-Setup-${version}.${ext}" },
+  "nsis": { "oneClick": false, "perMachine": false, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true }
+}

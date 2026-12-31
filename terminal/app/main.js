@@ -1,13 +1,15 @@
 // Window, tray, Windows notifications and the saved connection. No trading logic lives here.
-const { app, BrowserWindow, Tray, Menu, Notification, ipcMain, safeStorage, shell, nativeImage } = require('electron');
+// Two apps are built from this folder: the owner's Terminal, and MarketPulse View (edition "view"), which has no droplet and no buttons.
+const { app, BrowserWindow, Tray, Menu, Notification, ipcMain, safeStorage, shell, nativeImage, session } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
+const view = require('./package.json').edition === 'view' || process.argv.includes('--view'), NAME = view ? 'MarketPulse View' : 'MarketPulse Terminal';
 const demo = process.argv.includes('--demo');
 const testDir = process.env.MPT_TEST_DIR;                       // tests keep their own settings folder
 if (testDir) app.setPath('userData', testDir);
 const cfgFile = () => path.join(app.getPath('userData'), 'connection.json');
-let win, tray, quitting = false;
+let win, tray, quitting = false, kite = null;
 
 function readCfg() {
   try {
@@ -30,7 +32,7 @@ function show() { if (win) { if (win.isMinimized()) win.restore(); win.show(); w
 function create() {
   win = new BrowserWindow({
     width: 1440, height: 900, minWidth: 1080, minHeight: 680, show: false, backgroundColor: '#0d1014',
-    title: 'MarketPulse Terminal', icon: path.join(__dirname, 'icon.png'), autoHideMenuBar: true,
+    title: NAME, icon: path.join(__dirname, 'icon.png'), autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true,
       nodeIntegration: false, backgroundThrottling: false } });
   win.loadFile(path.join(__dirname, 'ui', 'index.html'));
@@ -46,11 +48,12 @@ function create() {
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', show);
-  app.setAppUserModelId('in.marketpulse.terminal');
+  app.setAppUserModelId(view ? 'in.marketpulse.view' : 'in.marketpulse.terminal');
   app.whenReady().then(() => {
-    ipcMain.handle('cfg:get', () => ({ ...readCfg(), demo, version: app.getVersion(),
+    ipcMain.handle('cfg:get', () => ({ ...(kite ? kite.settings() : readCfg()), demo, view, version: app.getVersion(),
       autostart: app.getLoginItemSettings().openAtLogin }));
-    ipcMain.handle('cfg:set', (_, c) => { writeCfg(c); return true; });
+    ipcMain.handle('cfg:set', (_, c) => { if (kite) kite.save(c); else writeCfg(c); return true; });
+    if (view) kite = require('./view').setup({ app, BrowserWindow, ipcMain, safeStorage, session, testDir, win: () => win });
     ipcMain.handle('autostart', (_, on) => { app.setLoginItemSettings({ openAtLogin: !!on }); return !!on; });
     ipcMain.on('notify', (_, n) => {
       if (testDir || !Notification.isSupported()) return;
@@ -64,7 +67,7 @@ else {
     win.on('focus', () => win.flashFrame(false));
     if (!testDir) {
       tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'icon.png')).resize({ width: 16, height: 16 }));
-      tray.setToolTip('MarketPulse Terminal');
+      tray.setToolTip(NAME);
       tray.setContextMenu(Menu.buildFromTemplate([{ label: 'Open', click: show }, { type: 'separator' },
         { label: 'Quit', click: () => { quitting = true; app.quit(); } }]));
       tray.on('click', show);
