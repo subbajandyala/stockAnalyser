@@ -13,9 +13,10 @@ const until = async (f, what) => { for (let i = 0; i < 80; i++) { if (await f())
     await w.click(`nav button:has-text("${n}")`); await w.waitForTimeout(900);
     assert.equal(await w.locator('.page.on').getAttribute('id'), 'p-' + id);
     assert.ok(await w.evaluate(() => document.documentElement.scrollWidth <= innerWidth), n + ' is wider than the window');
+    assert.deepEqual(await w.evaluate(() => [...document.querySelectorAll('.page.on .bar, .page.on .panel')].filter((x) => x.scrollWidth > x.clientWidth + 1).map((x) => x.id || x.className)), [], n + ' has something cut off');
     await w.screenshot({ path: path.join(shots, id + '.png') });
   }
-  await w.click('nav button:has-text("OI + Chart")'); await w.click('.card[data-sym=NIFTY]'); await w.waitForTimeout(700); assert.match(await w.textContent('#sighead'), /NIFTY, 3-minute/); assert.ok(await w.locator('#sigfeed .pick').count() > 3); await w.locator('#sigfeed .pick').nth(2).click(); await w.waitForTimeout(400); assert.match(await w.textContent('#info2'), /Latest/); await w.click('#pats2 button:has-text("Bot")'); await w.waitForTimeout(300); await w.click('#pats2 button:has-text("Off")'); await w.waitForTimeout(300); await w.click('#pats2 button:has-text("All")'); await w.waitForTimeout(400); assert.equal(await w.locator('.step').count(), 6);
+  await w.click('nav button:has-text("OI + Chart")'); await w.click('.card[data-sym=NIFTY]'); await w.waitForTimeout(700); assert.match(await w.textContent('#sighead'), /NIFTY, 3 min/); assert.ok(await w.locator('#sigfeed .pick').count() > 3); await w.locator('#sigfeed .pick').nth(2).click(); await w.waitForTimeout(400); assert.match(await w.textContent('#info2'), /Latest/); await w.click('#pats2 button:has-text("Bot")'); await w.waitForTimeout(300); await w.click('#pats2 button:has-text("Off")'); await w.waitForTimeout(300); await w.click('#pats2 button:has-text("All")'); await w.waitForTimeout(400); assert.equal(await w.locator('.step').count(), 6);
   await w.screenshot({ path: path.join(shots, 'sig2.png') });
   await w.click('#stop'); await w.screenshot({ path: path.join(shots, 'stop.png') });
   await w.click('dialog .danger'); await w.waitForSelector('dialog:has-text("no new buys")'); await w.click('dialog button');

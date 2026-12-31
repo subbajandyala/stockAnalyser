@@ -74,3 +74,7 @@ input[type=text],input[type=password]{font:14px var(--num);background:#0b0e12;co
 .info{font-size:13px;color:var(--mut);height:20px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.info b{color:var(--ink);font-weight:600}
 .sidenote{color:var(--mut);font-size:12.5px;margin:8px 0 6px}
 .item.pick{cursor:pointer}.item .uses{color:#ffd54a}
+.seg button{white-space:nowrap}.bar{flex-wrap:wrap;gap:8px 14px}.key{white-space:nowrap}
+.pats{display:flex;align-items:center;gap:7px;color:var(--mut);font-size:12.5px}
+.card{align-self:start;height:100%;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start}.card p{min-height:0;margin-bottom:8px}.step{padding:4px 0}
+.sigrow{min-height:400px;flex:1 0 400px}

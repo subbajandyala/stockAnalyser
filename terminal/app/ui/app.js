@@ -134,10 +134,21 @@ const marksOf = (sym, tf) => ((S.marks[sym] || {})[tf] || []).filter((m) => S.pa
 const hhmm = (t) => new Date(t * 1000).toISOString().slice(11, 16);
 // Candles the OI bot can trade get a yellow edge; every pattern gets a mark with its name.
 function dress(bars, sym, tf) { const bot = new Set(marksOf(sym, tf).filter((m) => m.bot).map((m) => m.t)); return bars.map((b) => bot.has(b.time) ? { ...b, borderColor: '#ffd54a', wickColor: '#ffd54a' } : b); }
-function patMarks(sym, tf, have) {
-  return marksOf(sym, tf).filter((m) => have.has(m.t)).map((m) => {
-    const up = m.side === 'bull', named = m.names.filter((n) => !isDoji(n) && (m.bot || !isStrong(n)));
-    return { time: m.t, position: up ? 'belowBar' : 'aboveBar', shape: 'circle', size: named.length ? 0.8 : 0.4, color: m.bot ? '#ffd54a' : m.side === 'neutral' ? '#7d8896' : up ? '#35b57c' : '#e5605a', text: named.join(' + ') };
+const SHORT = { 'Strong bull candle': 'Strong', 'Strong bear candle': 'Strong', 'Bullish engulfing': 'Engulfing', 'Bearish engulfing': 'Engulfing', 'Head & shoulders': 'H&S', 'Inverse head & shoulders': 'Inv. H&S', 'Inverted hammer': 'Inv. hammer', 'Morning doji star': 'Morning star', 'Evening doji star': 'Evening star' };
+const short = (n) => SHORT[n] || n.replace(/ (breakout|breakdown)/, '').replace(/(Ascending|Descending|Symmetrical) triangle/, 'Triangle').replace(/(Rising|Falling) channel/, 'Channel');
+// Names are written newest first and only where there is room at this zoom; the rest stay as dots (hover or the list has the name).
+function patMarks(sym, tf, have, ch, bars) {
+  const gap = (ch.timeScale().options() || {}).barSpacing || 6, idx = new Map(bars.map((b, i) => [b.time, i])), free = { up: 1e9, dn: 1e9 }, text = new Map();
+  const list = marksOf(sym, tf).filter((m) => have.has(m.t)), name = (m) => m.names.filter((n) => !isDoji(n) && (m.bot || !isStrong(n)));
+  for (const m of list.slice().sort((a, b) => (b.t === S.pick) - (a.t === S.pick) || b.t - a.t)) {
+    const n = name(m); if (!n.length) continue;
+    const t = short(n.find((q) => !isStrong(q)) || n[0]), side = m.side === 'bull' ? 'up' : 'dn', half = (t.length * 6.6 + 8) / 2 / gap, i = idx.get(m.t);
+    if (!Array.isArray(free[side])) free[side] = [];
+    if (free[side].every(([a, b]) => i + half < a || i - half > b)) { free[side].push([i - half, i + half]); text.set(m.t, t); }
+  }
+  return list.map((m) => {
+    const up = m.side === 'bull', named = name(m);
+    return { time: m.t, position: up ? 'belowBar' : 'aboveBar', shape: 'circle', size: named.length ? 0.8 : 0.4, color: m.bot ? '#ffd54a' : m.side === 'neutral' ? '#7d8896' : up ? '#35b57c' : '#e5605a', text: text.get(m.t) || '' };
   });
 }
 function patLines(ch, old, sym, tf, have) {
@@ -151,18 +162,19 @@ function patInfo(node, sym, tf, time) {
   if (!m) return fill(node, el('span', '', time ? `${hhmm(time)}: no pattern` : 'No pattern yet'));
   fill(node, el('span', '', `${time ? '' : 'Latest: '}${hhmm(m.t)} `), el('b', '', m.names.join(' + ')), el('span', '', `. ${mean(m.names[0])}${m.bot ? ' The bot trades this if OI agrees.' : ''}`));
 }
-const patSeg = (id) => seg($(id), [['all', 'All patterns'], ['bot', "Bot's candles"], ['off', 'Off']], S.pat, (v) => { S.pat = v; localStorage.pat = v; render(); });
+const patSeg = (id) => seg($(id), [['all', 'All'], ['bot', "Bot's"], ['off', 'Off']], S.pat, (v) => { S.pat = v; localStorage.pat = v; render(); });
+const onZoom = (ch, f) => { let old = 0; ch.timeScale().subscribeVisibleLogicalRangeChange(() => { const g = (ch.timeScale().options() || {}).barSpacing; if (Math.abs(g - old) < 0.3) return; old = g; clearTimeout(zoomT); zoomT = setTimeout(() => f() && f()(), 120); }); };
 const hover = (ch, id, at) => ch.subscribeCrosshairMove((p) => { const [s, tf] = at(); patInfo($(id), s, tf, p.time); });
 
 // ── chart ──
 const LC = LightweightCharts, theme = { layout: { background: { color: '#14191f' }, textColor: '#8d98a6', fontFamily: '"Segoe UI",sans-serif' }, grid: { vertLines: { color: '#1b2129' }, horzLines: { color: '#1b2129' } }, rightPriceScale: { borderColor: '#252c35' }, timeScale: { borderColor: '#252c35', timeVisible: true, secondsVisible: false, rightOffset: 4 }, crosshair: { mode: 0 }, autoSize: true };
-let pat1 = [], pat2 = [], chart, ser, lines = [], lineSig = '', bars = [];
+let deskMarks = null, sigMarks = null, zoomT, pat1 = [], pat2 = [], chart, ser, lines = [], lineSig = '', bars = [];
 function askCandles() { if (link) for (const sym of new Set(S.page === 'sig' ? [S.sigsym] : [S.sym])) link.send({ op: 'candles', sym }); }
 function agg(rows, tf) { const out = []; for (const [t, o, h, l, c] of rows) { const k = t - t % (tf * 60), b = out[out.length - 1]; if (b && b.time === k) { b.high = Math.max(b.high, h); b.low = Math.min(b.low, l); b.close = c; } else out.push({ time: k, open: o, high: h, low: l, close: c }); } return out; }
 function drawChart(fit) {
-  if (!chart) { chart = LC.createChart($('chart'), theme); hover(chart, 'info1', () => [S.sym, S.tf]); ser = chart.addCandlestickSeries({ upColor: '#35b57c', downColor: '#e5605a', wickUpColor: '#35b57c', wickDownColor: '#e5605a', borderVisible: false, priceFormat: { type: 'price', precision: 1, minMove: 0.1 } }); }
+  if (!chart) { chart = LC.createChart($('chart'), theme); hover(chart, 'info1', () => [S.sym, S.tf]); onZoom(chart, () => deskMarks); ser = chart.addCandlestickSeries({ upColor: '#35b57c', downColor: '#e5605a', wickUpColor: '#35b57c', wickDownColor: '#e5605a', borderVisible: false, priceFormat: { type: 'price', precision: 1, minMove: 0.1 } }); }
   const rows = S.candles[S.sym]; bars = rows ? agg(rows, S.tf) : []; ser.setMarkers([]); ser.setData(dress(bars, S.sym, S.tf));
-  const have = new Set(bars.map((b) => b.time)); ser.setMarkers(patMarks(S.sym, S.tf, have)); pat1 = patLines(chart, pat1, S.sym, S.tf, have); patSeg('pats1'); patInfo($('info1'), S.sym, S.tf);
+  const have = new Set(bars.map((b) => b.time)); deskMarks = () => ser.setMarkers(patMarks(S.sym, S.tf, have, chart, bars)); deskMarks(); pat1 = patLines(chart, pat1, S.sym, S.tf, have); patSeg('pats1'); patInfo($('info1'), S.sym, S.tf);
   if (fit && bars.length) chart.timeScale().setVisibleLogicalRange({ from: bars.length - 95, to: bars.length + 5 });
   lineSig = ''; levelLines(); $('chartnote').textContent = rows ? '' : 'Loading chart';
 }
@@ -226,9 +238,9 @@ function cards() {
 }
 function sigPage() {
   cards(); const s = S.sigsym, o = S.oi, rows = S.candles[s], bars3 = rows ? agg(rows, 3) : [];
-  $('sighead').textContent = rows ? `${s}, 3-minute candles` : `${s}, loading chart`;
+  $('sighead').textContent = rows ? `${s}, 3 min` : `${s}, loading`;
   if (!sgc) {
-    sgc = LC.createChart($('sigchart'), theme); hover(sgc, 'info2', () => [S.sigsym, 3]);
+    sgc = LC.createChart($('sigchart'), theme); hover(sgc, 'info2', () => [S.sigsym, 3]); onZoom(sgc, () => sigMarks);
     sgs = sgc.addCandlestickSeries({ upColor: '#35b57c', downColor: '#e5605a', wickUpColor: '#35b57c', wickDownColor: '#e5605a', borderVisible: false, priceFormat: { type: 'price', precision: 1, minMove: 0.1 } });
     sgs.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.3 } });
     sgh = sgc.addHistogramSeries({ priceScaleId: 'oi', priceLineVisible: false, lastValueVisible: false }); sgh.priceScale().applyOptions({ scaleMargins: { top: 0.76, bottom: 0 } });
@@ -243,7 +255,7 @@ function sigPage() {
   if (bars3.length) sgh.setData(Object.keys(h).map(Number).filter((t) => t >= bars3[0].time).sort((a, b) => a - b).map((time) => ({ time, value: h[time], color: h[time] >= 0 ? '#35b57c99' : '#e5605a99' })));
   const mine = S.feed.filter((f) => f.sym === s), have = new Set(bars3.map((b) => b.time));
   pat2 = patLines(sgc, pat2, s, 3, have);
-  if (bars3.length) sgs.setMarkers([...patMarks(s, 3, have), ...(!o ? [] : mine.filter((f) => f.kind === 'signal' && have.has(at(f.time))).map((f) => ({ time: at(f.time), position: f.side === 'CE' ? 'belowBar' : 'aboveBar', shape: f.side === 'CE' ? 'arrowUp' : 'arrowDown', size: 1.6, color: f.side === 'CE' ? '#35b57c' : '#e5605a', text: f.side + (/✓ BUY/.test(f.status) ? ' bought' : ' signal') })))].sort((a, b) => a.time - b.time));
+  sigMarks = () => bars3.length && sgs.setMarkers([...patMarks(s, 3, have, sgc, bars3), ...(!o ? [] : mine.filter((f) => f.kind === 'signal' && have.has(at(f.time))).map((f) => ({ time: at(f.time), position: f.side === 'CE' ? 'belowBar' : 'aboveBar', shape: f.side === 'CE' ? 'arrowUp' : 'arrowDown', size: 1.6, color: f.side === 'CE' ? '#35b57c' : '#e5605a', text: f.side + (/✓ BUY/.test(f.status) ? ' bought' : ' signal') })))].sort((a, b) => a.time - b.time)); sigMarks();
   if (bars3.length && sgFit !== s) { sgFit = s; sgc.timeScale().setVisibleLogicalRange({ from: bars3.length - 80, to: bars3.length + 4 }); }
   seg($('sidetab'), [['pat', 'Patterns'], ['bot', 'What the bot did']], S.side, (v) => { S.side = v; sigPage(); });
   $('sidenote').textContent = S.side === 'pat' ? 'A pattern alone was right only about half the time in an 81-day test. Yellow ones are traded only if OI agrees.' : `${s}${o && !o.today ? `, ${o.day}` : ', today'}`;
@@ -327,7 +339,7 @@ function setPage() {
 }
 
 function render() {
-  const p = S.page; if (p === 'desk') { seg($('syms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY'], ['BANKNIFTY', 'BANK']], S.sym, (v) => { S.sym = v; render(); if (!S.candles[v]) askCandles(); }); seg($('tfs'), [1, 3, 5, 15].map((t) => [t, t + ' min']), S.tf, (v) => { S.tf = v; render(); }); drawChart(true); attn(); dirPanel(); renderAlerts(); }
+  const p = S.page; if (p === 'desk') { seg($('syms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY'], ['BANKNIFTY', 'BANK']], S.sym, (v) => { S.sym = v; render(); if (!S.candles[v]) askCandles(); }); seg($('tfs'), [1, 3, 5, 15].map((t) => [t, t + 'm']), S.tf, (v) => { S.tf = v; render(); }); drawChart(true); attn(); dirPanel(); renderAlerts(); }
   if (p === 'al') alertsPage();
   if (p === 'sig') { sigPage(); if (!S.candles[S.sigsym]) askCandles(); }
   if (p === 'pos') posPage(); if (p === 'oi') oiPage(); if (p === 'bots') botsPage(); if (p === 'set') setPage(); stopBtn();

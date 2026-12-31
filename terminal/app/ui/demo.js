@@ -62,7 +62,7 @@ window.startDemo = function (emit) {
         const g = d > 0 ? p.close < p.open && c.close > p.open : p.close > p.open && c.close < p.open;
         if (g && Math.abs(d) > 0.5 * r) m.names.push(d > 0 ? 'Bullish engulfing' : 'Bearish engulfing');
         else if (Math.abs(d) < 0.1 * r) { m.names.push('Doji'); m.side = 'neutral'; }
-        else if (Math.min(c.open, c.close) - c.low > 1.6 * Math.abs(d)) { m.names.push('Hammer'); m.side = 'bull'; }
+        else if (b[k - 4].close > c.close && Math.min(c.open, c.close) - c.low > 1.6 * Math.abs(d)) { m.names.push('Hammer'); m.side = 'bull'; }
         else if (Math.abs(d) > 0.7 * r && r > 1.15 * avg) m.names.push(d > 0 ? 'Strong bull candle' : 'Strong bear candle');
         if (tf === 3 && r > 1.15 * avg && r < 2 * avg && /ngulf|Strong/.test(m.names[0] || '')) m.bot = true;
         if (m.names.length) out.push(m);
