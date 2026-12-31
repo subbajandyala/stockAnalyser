@@ -41,4 +41,4 @@ const until = async (f, what) => { for (let i = 0; i < 80; i++) { if (await f())
   assert.equal(got.filter((m) => m.op === 'stop_all').length, 1); await w.click('dialog button');
   sock.close(); await until(async () => /old/.test(await w.textContent('#banner')), 'old numbers warning'); await w.waitForSelector('.conn.ok');
   await app.close(); srv.close(); assert.deepEqual(errs, []); console.log('all app checks passed');
-})().catch((e) => { console.error(e); process.exit(1); });
+})().catch((e) => { console.log('::error::' + String(e.stack || e).replace(/%/g, '%25').replace(/\r?\n/g, '%0A').slice(0, 1800)); process.exit(1); });
