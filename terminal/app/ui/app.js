@@ -243,7 +243,7 @@ function sigPage() {
   if (bars3.length) sgh.setData(Object.keys(h).map(Number).filter((t) => t >= bars3[0].time).sort((a, b) => a - b).map((time) => ({ time, value: h[time], color: h[time] >= 0 ? '#35b57c99' : '#e5605a99' })));
   const mine = S.feed.filter((f) => f.sym === s), have = new Set(bars3.map((b) => b.time));
   pat2 = patLines(sgc, pat2, s, 3, have);
-  if (bars3.length) sgs.setMarkers([...patMarks(s, 3, have), ...(!o ? [] : mine.filter((f) => f.kind === 'signal' && have.has(at(f.time))).map((f) => ({ time: at(f.time), position: f.side === 'CE' ? 'belowBar' : 'aboveBar', shape: f.side === 'CE' ? 'arrowUp' : 'arrowDown', size: 1.6, color: f.side === 'CE' ? '#35b57c' : '#e5605a', text: f.side + (/✓ BUY/.test(f.status) ? ' bought' : ' signal') }))].sort((a, b) => a.time - b.time));
+  if (bars3.length) sgs.setMarkers([...patMarks(s, 3, have), ...(!o ? [] : mine.filter((f) => f.kind === 'signal' && have.has(at(f.time))).map((f) => ({ time: at(f.time), position: f.side === 'CE' ? 'belowBar' : 'aboveBar', shape: f.side === 'CE' ? 'arrowUp' : 'arrowDown', size: 1.6, color: f.side === 'CE' ? '#35b57c' : '#e5605a', text: f.side + (/✓ BUY/.test(f.status) ? ' bought' : ' signal') })))].sort((a, b) => a.time - b.time));
   if (bars3.length && sgFit !== s) { sgFit = s; sgc.timeScale().setVisibleLogicalRange({ from: bars3.length - 80, to: bars3.length + 4 }); }
   seg($('sidetab'), [['pat', 'Patterns'], ['bot', 'What the bot did']], S.side, (v) => { S.side = v; sigPage(); });
   $('sidenote').textContent = S.side === 'pat' ? 'A pattern alone was right only about half the time in an 81-day test. Yellow ones are traded only if OI agrees.' : `${s}${o && !o.today ? `, ${o.day}` : ', today'}`;
