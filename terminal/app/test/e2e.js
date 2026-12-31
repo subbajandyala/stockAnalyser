@@ -7,7 +7,7 @@ const until = async (f, what) => { for (let i = 0; i < 80; i++) { if (await f())
 (async () => {
   process.on('exit', () => { if (errs.length) fs.writeSync(1, '\n::error::page errors ' + errs.join(' | ').replace(/\r?\n/g, '%0A').slice(0, 1500) + '\n'); });
   const errs = [], dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mpt-'));
-  let app = await open(dir, true), w = await app.firstWindow(); w.on('pageerror', (e) => errs.push(String(e)));
+  let app = await open(dir, true), w = await app.firstWindow(); w.on('pageerror', (e) => errs.push(String(e.stack || e).slice(0, 700)));
   await w.waitForSelector('.conn.demo'); await w.waitForTimeout(2500);
   for (const [n, id] of [['Live desk', 'desk'], ['OI + Chart', 'sig'], ['Alerts', 'al'], ['Positions', 'pos'], ['OI live', 'oi'], ['Bots', 'bots'], ['Settings', 'set']]) {
     await w.click(`nav button:has-text("${n}")`); await w.waitForTimeout(900);
@@ -31,7 +31,7 @@ const until = async (f, what) => { for (let i = 0; i < 80; i++) { if (await f())
     if (m.op === 'stop_all') say('did', ['OI bot: no new buys']);
   }));
   await new Promise((r) => srv.on('listening', r)); const host = '127.0.0.1:' + srv.address().port;
-  app = await open(dir, false); w = await app.firstWindow(); w.on('pageerror', (e) => errs.push(String(e)));
+  app = await open(dir, false); w = await app.firstWindow(); w.on('pageerror', (e) => errs.push(String(e.stack || e).slice(0, 700)));
   await w.fill('#host', host); await w.fill('#key', 'wrong'); await w.click('form button:not([type=button])');
   await until(async () => /Wrong key/.test(await w.textContent('#conn')), 'wrong key is shown');
   await w.click('nav button:has-text("Settings")'); await w.fill('#key', 'right'); await w.click('form button:not([type=button])');

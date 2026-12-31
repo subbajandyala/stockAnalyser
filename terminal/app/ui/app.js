@@ -131,7 +131,7 @@ function liveBar() {
     const r = S.candles[s], v = t.px[s] && t.px[s].ltp, last = r[r.length - 1]; if (!v) continue;
     if (last && last[0] === m) { last[2] = Math.max(last[2], v); last[3] = Math.min(last[3], v); last[4] = v; } else if (!last || m > last[0]) r.push([m, v, v, v, v]);
   }
-  if (S.page === 'sig' && sgs && S.candles[S.sigsym]) { const b = agg(S.candles[S.sigsym].slice(-6), 3).pop(), k = b && agg(S.candles[S.sigsym].filter((r) => r[0] >= b.time), 3)[0]; if (k) sgs.update(k); }
+  if (S.page === 'sig' && sgs && sgFit === S.sigsym && S.candles[S.sigsym]) { const b = agg(S.candles[S.sigsym].slice(-6), 3).pop(), k = b && agg(S.candles[S.sigsym].filter((r) => r[0] >= b.time), 3)[0]; if (k) sgs.update(k); }
   const rows = S.candles[S.sym], p = t.px[S.sym] && t.px[S.sym].ltp; if (!rows || !p) return;
   if (S.page !== 'desk' || !ser) return;
   const b = agg(rows.slice(-S.tf - 1), S.tf).pop(), k = m - m % (S.tf * 60), all = agg(rows.filter((r) => r[0] >= k), S.tf)[0] || b; ser.update(all); levelLines();
@@ -192,13 +192,15 @@ function sigPage() {
     sgs.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.3 } });
     sgh = sgc.addHistogramSeries({ priceScaleId: 'oi', priceLineVisible: false, lastValueVisible: false }); sgh.priceScale().applyOptions({ scaleMargins: { top: 0.76, bottom: 0 } });
   }
-  sgs.setData(bars3); sgLines.forEach((l) => sgs.removePriceLine(l)); sgLines = [];
-  const w = o && o.walls[s]; if (w) sgLines = [[w[0], '#a65b57', 'Call wall'], [w[1], '#3f8a68', 'Put wall']].map(([price, color, title]) => sgs.createPriceLine({ price, color, title, lineWidth: 1, lineStyle: 2, axisLabelVisible: true }));
+  sgLines.forEach((l) => sgs.removePriceLine(l)); sgLines = []; sgs.setMarkers([]);                    // arrows go first: they need the candles under them
+  if (sgFit !== s) { sgh.setData([]); sgs.setData([]); }
+  if (bars3.length) sgs.setData(bars3);
+  const w = o && o.walls[s]; if (w && bars3.length) sgLines = [[w[0], '#a65b57', 'Call wall'], [w[1], '#3f8a68', 'Put wall']].map(([price, color, title]) => sgs.createPriceLine({ price, color, title, lineWidth: 1, lineStyle: 2, axisLabelVisible: true }));
   const at = (hm) => { const t = Date.parse(`${o.day}T${hm}:00Z`) / 1000; return t - t % 180; }, h = {}, or = (o && o.rows[s]) || [];
   for (let i = 1; i < or.length; i++) { const a = or[i], b = or[i - 1]; if (a[9] === b[9] && a[10] === b[10]) h[at(a[0])] = (h[at(a[0])] || 0) + (a[3] - b[3]) - (a[2] - b[2]); }
-  sgh.setData(Object.keys(h).map(Number).sort((a, b) => a - b).map((time) => ({ time, value: h[time], color: h[time] >= 0 ? '#35b57c99' : '#e5605a99' })));
+  if (bars3.length) sgh.setData(Object.keys(h).map(Number).filter((t) => t >= bars3[0].time).sort((a, b) => a - b).map((time) => ({ time, value: h[time], color: h[time] >= 0 ? '#35b57c99' : '#e5605a99' })));
   const mine = S.feed.filter((f) => f.sym === s), have = new Set(bars3.map((b) => b.time));
-  sgs.setMarkers(!o ? [] : mine.filter((f) => f.kind === 'signal' && have.has(at(f.time))).map((f) => ({ time: at(f.time), position: f.side === 'CE' ? 'belowBar' : 'aboveBar', shape: f.side === 'CE' ? 'arrowUp' : 'arrowDown', color: f.side === 'CE' ? '#35b57c' : '#e5605a', text: f.side + (/✓ BUY/.test(f.status) ? ' bought' : '') })).sort((a, b) => a.time - b.time));
+  if (bars3.length) sgs.setMarkers(!o ? [] : mine.filter((f) => f.kind === 'signal' && have.has(at(f.time))).map((f) => ({ time: at(f.time), position: f.side === 'CE' ? 'belowBar' : 'aboveBar', shape: f.side === 'CE' ? 'arrowUp' : 'arrowDown', color: f.side === 'CE' ? '#35b57c' : '#e5605a', text: f.side + (/✓ BUY/.test(f.status) ? ' bought' : '') })).sort((a, b) => a.time - b.time));
   if (bars3.length && sgFit !== s) { sgFit = s; sgc.timeScale().setVisibleLogicalRange({ from: bars3.length - 80, to: bars3.length + 4 }); }
   $('didhead').textContent = `What the bot did in ${s}` + (o && !o.today ? `, ${o.day}` : '');
   fill($('sigfeed'), ...(mine.length ? mine.slice().reverse().map((f) => el('div', 'item', el('time', '', f.time), el('div', '', el('b', f.kind === 'skip' ? 'mut' : f.side === 'CE' ? 'up' : 'dn', f.kind === 'signal' ? 'Signal ' + f.title : f.title), el('p', '', f.text), f.status ? el('p', /✓/.test(f.status) ? 'up' : 'warn', f.status) : null))) : [el('div', 'empty', 'Nothing yet.')]));
