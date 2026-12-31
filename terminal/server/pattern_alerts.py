@@ -17,6 +17,7 @@ import server as S
 
 STATE = S.ROOT / ".pattern_alerts.json"
 NAMES = ("NIFTY", "SENSEX")
+STEP = {"NIFTY": 50, "SENSEX": 100}
 # pattern → (candle minutes, went this way after 30 min in the one-year test, what it is)
 TESTED = {
     "Squeeze": (10, 56, "highs came down and lows came up for over 2 hours, then it closed outside"),
@@ -41,21 +42,22 @@ def found(rows: list, upto: int, cache: dict) -> list:
                 if n == "Squeeze forming":
                     if hm <= 870:
                         up, lo = m["sq"][0][3], m["sq"][1][3]
-                        out.append((t, "forming", "squeeze forming", f"The range is shrinking. Upper line {up:,.0f}, lower line {lo:,.0f}.\n"
-                                    "Wait for a 10-min candle to close outside one of them.", "default"))
+                        out.append((t, "forming", "WAIT: squeeze forming", "WAIT, no side yet. The range is shrinking.\n"
+                                    f"10-min close above {up:,.0f} = bullish, CE side.\n10-min close below {lo:,.0f} = bearish, PE side.", "default"))
                     continue
-                side = "up" if m["side"] == "bull" else "down"
+                side = "down" if "↓" in n else "up"
                 if t - last.get((kind, side), 0) < 3600:
                     continue
                 last[kind, side] = t
-                txt = f"{tf}-min chart: {TESTED[kind][2]}."
+                word, opt = ("BULLISH", "CE") if side == "up" else ("BEARISH", "PE")
+                txt = f"{word}: {opt} side.\n{tf}-min chart: {TESTED[kind][2]}."
                 if m.get("sq") and kind != "Double bottom":
                     txt += f"\nLines: {m['sq'][0][3]:,.0f} and {m['sq'][1][3]:,.0f}. Back inside them = it failed."
                 elif m["note"].startswith("bottoms"):
                     txt += f"\n{m['note'][:1].upper()}{m['note'][1:]}."
-                txt += f"\nIn a 1-year test it kept going {side} {TESTED[kind][1]}% of the time after 30 min. Not a buy signal, no order placed."
+                txt += f"\nIn a 1-year test it kept going {side} {TESTED[kind][1]}% of the time after 30 min. No order placed."
                 name = n if S.ARROW[side] in n else f"{n} ↑"
-                out.append((t, f"{kind}|{side}", name[:1].lower() + name[1:], txt, "high"))
+                out.append((t, f"{kind}|{side}", f"{word} → {opt}: {name[:1].lower() + name[1:]}", txt, "high"))
     return sorted(out, key=lambda x: x[0])
 
 
@@ -127,6 +129,10 @@ def main() -> None:
         if not rows or rows[-1][0] // 86400 != ep // 86400:
             continue
         for key, t, title, text, prio in due(found([r for r in rows if r[0] < ep], ep, {}), st, sym, ep):
+            for opt in ("CE", "PE"):
+                if f"→ {opt}" in title:                      # the strike nearest the index
+                    step = STEP[sym]
+                    text = text.replace(f"{opt} side.", f"{opt} side, nearest strike {round(rows[-1][4] / step) * step} {opt}.", 1)
             ok = push(f"📐 {sym} {title} {rows[-1][4]:,.0f}", text, prio)
             print(f"{now:%Y-%m-%d %H:%M} {sym} {title} {'sent' if ok else 'NOT SENT'}", flush=True)
             if ok:

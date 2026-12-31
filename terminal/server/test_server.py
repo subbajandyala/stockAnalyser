@@ -288,19 +288,25 @@ class PatternAlerts(unittest.TestCase):
         end = rows[-1][0] + 60
         ask = lambda up: A.due(A.found([r for r in rows if r[0] < up], up, {}), st, "NIFTY", up)      # noqa: E731
         first = ask(end - 600)
-        self.assertEqual([x[2] for x in first], ["squeeze forming"])
+        self.assertEqual([x[2] for x in first], ["WAIT: squeeze forming"])
         st.update({x[0]: x[1] for x in first})
         self.assertEqual(ask(end - 600), [])                                  # never twice
         hit = ask(end)
-        self.assertIn(("squeeze breakout ↑", "high"), [(x[2], x[4]) for x in hit])
-        self.assertTrue(all("no order placed" in x[3] for x in hit))
+        self.assertIn(("BULLISH → CE: squeeze breakout ↑", "high"), [(x[2], x[4]) for x in hit])
+        self.assertTrue(all("No order placed" in x[3] for x in hit))
         st.update({x[0]: x[1] for x in hit})
         self.assertEqual(ask(end + 300), [])
         self.assertEqual(ask(end + 900), [])                                  # too old to send
 
+    def test_bearish(self):
+        import pattern_alerts as A
+        rows = Squeeze().rows(25050)
+        up = rows[-1][0] + 60
+        self.assertIn("BEARISH → PE: squeeze breakdown ↓", [x[2] for x in A.found(rows, up, {})])
+
     def test_label(self):
-        x = S.push_item({"id": "1", "time": 0, "title": "📐 NIFTY squeeze breakout ↑ 25,126", "topic": "x"}, {})
-        self.assertEqual((x["label"], x["group"], x["bot"]), ("PATTERN", "info", "Patterns"))
+        x = S.push_item({"id": "1", "time": 0, "title": "📐 NIFTY BULLISH → CE: squeeze breakout ↑ 25,126", "topic": "x"}, {})
+        self.assertEqual((x["label"], x["group"], x["bot"], x["side"]), ("PATTERN", "info", "Patterns", "CE"))
 
 
 if __name__ == "__main__":

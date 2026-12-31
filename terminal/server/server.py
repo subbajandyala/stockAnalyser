@@ -550,7 +550,7 @@ def big_break(b: list, i: int, tf: int) -> dict | None:
         up, lo, tol = x["up"], x["lo"], 0.05 * x["size"]
         st = "up" if c > up(i) + tol and pc <= up(i - 1) + tol else "down" if c < lo(i) - tol and pc >= lo(i - 1) - tol else ""
         if st:                                               # the longest shape that breaks decides
-            return None if x["kind"] not in BIG else {"name": x["kind"], "state": st, "up": (x["h"], up(x["h"]), up(i)), "lo": (x["l"], lo(x["l"]), lo(i))}
+            return None if x["kind"] not in BIG and "wedge" not in x["kind"] else {"name": x["kind"], "state": st, "up": (x["h"], up(x["h"]), up(i)), "lo": (x["l"], lo(x["l"]), lo(i))}
     return None
 
 
@@ -559,6 +559,50 @@ ARROW = {"up": "breakout ↑", "down": "breakdown ↓"}
 
 def two_lines(b: list, i: int, x: dict) -> list:
     return [[b[j]["t"], round(v, 2), b[i]["t"], round(e, 2)] for j, v, e in (x["up"], x["lo"]) if j < i]
+
+
+def weak_marks(b: list, i: int, tf: int) -> list:
+    """Known patterns that were no better than a coin flip in the one-year test: only drawn, never alerted.
+    → [(name, "up" / "down", lines)]"""
+    day, d0 = b[i]["t"] // 86400, i
+    while d0 > 0 and b[d0 - 1]["t"] // 86400 == day:
+        d0 -= 1
+    if i - d0 < 2:
+        return []
+    c, pc, out, k90, t = b[i]["close"], b[i - 1]["close"], [], -(-90 // tf), b[i]["t"]
+    flat = lambda j, v: [b[j]["t"], round(v, 2), t, round(v, 2)]                                    # noqa: E731
+    hs, ls = max(range(d0, i), key=lambda j: b[j]["high"]), min(range(d0, i), key=lambda j: b[j]["low"])
+    if i - hs >= k90 and c > b[hs]["high"]:
+        out.append(("Day high break", "up", [flat(hs, b[hs]["high"])]))
+    if i - ls >= k90 and c < b[ls]["low"]:
+        out.append(("Day low break", "down", [flat(ls, b[ls]["low"])]))
+    if d0:
+        y = [x for x in b[:d0] if x["t"] // 86400 == b[d0 - 1]["t"] // 86400]
+        yh, yl = max(x["high"] for x in y), min(x["low"] for x in y)
+        if y[0]["t"] % 86400 == 33300:                       # only when all of yesterday is there
+            if c > yh >= pc:
+                out.append(("Yesterday's high break", "up", [flat(d0, yh)]))
+            if c < yl <= pc:
+                out.append(("Yesterday's low break", "down", [flat(d0, yl)]))
+    k = d0 + 30 // tf
+    if i > k and t % 86400 < 43200:
+        oh, ol = max(x["high"] for x in b[d0:k]), min(x["low"] for x in b[d0:k])
+        if c > oh >= pc:
+            out.append(("Opening range break", "up", [flat(d0, oh)]))
+        if c < ol <= pc:
+            out.append(("Opening range break", "down", [flat(d0, ol)]))
+    for p in range(max(3, 15 // tf), max(4, 45 // tf) + 1):  # a sharp run, a small pause, then on
+        for q in range(max(3, 20 // tf), max(4, 40 // tf) + 1):
+            s = i - p - q
+            if s < d0:
+                continue
+            run, pause = b[s + p - 1]["close"] - b[s]["open"], b[s + p:i]
+            hi, lo = max(x["high"] for x in pause), min(x["low"] for x in pause)
+            if abs(run) < 0.003 * c or hi - lo > 0.5 * abs(run):
+                continue
+            if run > 0 and c > hi >= pc or run < 0 and c < lo <= pc:
+                return out + [("Bull flag" if run > 0 else "Bear flag", "up" if run > 0 else "down", [flat(s + p, hi), flat(s + p, lo)])]
+    return out
 
 
 def marks(rows: list, tf: int, upto: int, e: dict, cache: dict) -> list:
@@ -590,8 +634,8 @@ def marks(rows: list, tf: int, upto: int, e: dict, cache: dict) -> list:
                 bars = [(dt.datetime.fromtimestamp(r[0], dt.timezone.utc).replace(tzinfo=None), *r[1:5]) for r in rows
                         if r[0] < b[i]["t"] + 180]
                 bot = bot_rules()["candle3"](bars, d.date(), d.hour * 60 + d.minute + 2)
-            cache[key] = (found, bot, squeeze(b, i, tf), big_break(b, i, tf) if tf in (10, 15) else None)
-        found, bot, sq, bb = cache[key]
+            cache[key] = (found, bot, squeeze(b, i, tf), big_break(b, i, tf) if tf > 3 else None, weak_marks(b, i, tf) if tf > 3 else [])
+        found, bot, sq, bb, weak = cache[key]
         m = {"t": b[i]["t"], "names": [], "side": "neutral", "bot": False, "note": "", "lines": []}
         for n, s, d, ch in found:
             if n in ("V-bottom", "Spike top"):                       # one mark per turn
@@ -620,11 +664,25 @@ def marks(rows: list, tf: int, upto: int, e: dict, cache: dict) -> list:
             m["note"] = f"range squeezed from {vh - vl:,.0f} to {up - low:,.0f} points · lines at {up:,.1f} and {low:,.1f}"
             if st != "forming":
                 broke, m["side"] = b[i]["t"], "bull" if st == "up" else "bear"      # one mark per triangle
-        if bb and b[i]["t"] - big.get((bb["name"], bb["state"]), 0) >= 3600:
-            big[bb["name"], bb["state"]] = b[i]["t"]
-            m["names"].insert(0, f"Big {bb['name']} {ARROW[bb['state']]}")
-            m["sq"], m["side"] = m.get("sq", []) + two_lines(b, i, bb), "bull" if bb["state"] == "up" else "bear"
-            m["note"] = m["note"] or f"lines at {bb['up'][2]:,.1f} and {bb['lo'][2]:,.1f}"
+        new = []
+        if bb and (tf > 5 or bb["name"] not in BIG):         # the big ones were tested on 10 and 15 min
+            good = bb["name"] in BIG
+            new.append((f"Big {bb['name']} {ARROW[bb['state']]}" if good else
+                        f"{bb['name'].capitalize()} {ARROW[bb['state']]} (weak)", bb["state"], two_lines(b, i, bb), good))
+        new += [(f"{n} {'↑' if st == 'up' else '↓'} (weak)", st, ln, False) for n, st, ln in weak]
+        for n, st, ln, good in new:
+            if b[i]["t"] - big.get(n, 0) < 3600:
+                continue
+            big[n] = b[i]["t"]
+            if good or not m["names"]:
+                m["side"] = "bull" if st == "up" else "bear"
+            m["names"].insert(0 if good else len(m["names"]), n)
+            if good:
+                m["sq"] = m.get("sq", []) + ln
+                m["note"] = m["note"] or f"lines at {ln[0][3]:,.1f} and {ln[-1][3]:,.1f}"
+            else:
+                m["lines"] += ln
+                m["note"] = m["note"] or "no better than a coin flip in a one-year test"
         if m["names"]:
             out.append(m)
     return out
