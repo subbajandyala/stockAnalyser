@@ -346,6 +346,17 @@ def build_positions(net: list, orders: list, gtts: list, funds: float | None, pe
 OFF = {"agent", "cpr", "hammer"}   # switched off by the user on 31 Dec 2026; remove an id here when its bot is started again
 
 
+def next_expiry(today: dt.date) -> tuple:
+    """(date, names) of the nearest NIFTY / SENSEX option expiry, from the OI bot's newest instrument list."""
+    files = sorted((ROOT / "data" / "oitrend").glob("instr_*.json"))
+    with contextlib.suppress(Exception):
+        d = json.loads(files[-1].read_text())
+        by = {n: min(x for x in d[n] if x >= str(today)) for n in ("NIFTY", "SENSEX") if isinstance(d.get(n), dict)}
+        first = min(by.values())
+        return dt.date.fromisoformat(first), " and ".join(n for n, x in by.items() if x == first)
+    return None, ""
+
+
 def bot_list(now: dt.datetime) -> list:
     e = read_env(ROOT / ".env")
     pe = {**read_env(PULSE / ".env"), **read_env(PULSE / ".env.local")}
@@ -373,6 +384,10 @@ def bot_list(now: dt.datetime) -> list:
             state = "ok" if limit and age <= limit else "idle"
         else:
             state = "ok" if limit == 0 or age <= limit else "late"
+        if bid == "gamma":
+            day, names = next_expiry(now.date())
+            if day and day != now.date():
+                state, what = "idle", f"Expiry days only. Next: {names}, {day:%a} {day.day} {day:%b}"
         if bid in OFF:
             state, what = "idle", "Switched off"
         out.append({"id": bid, "name": name, "what": what, "state": state, "orders": orders,
