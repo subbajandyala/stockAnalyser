@@ -33,12 +33,13 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-VERSION = "1.3.0"
+VERSION = "1.5.0"
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 ROOT = pathlib.Path(os.environ.get("MPT_ROOT", "/root/stockAnalyser"))
 PULSE = pathlib.Path(os.environ.get("MPT_PULSE", "/root/pulse"))
 IOS = pathlib.Path(os.environ.get("MPT_IOS", "/root/ios"))
 ALERT_FILE = pathlib.Path(os.environ.get("MPT_ALERTS", "/root/.marketpulse_terminal_alerts.jsonl"))
+MOOD_FILE = pathlib.Path(os.environ.get("MPT_MOOD", "/root/prediction_model/mood.json"))
 NTFY = os.environ.get("MPT_NTFY", "wss://ntfy.sh")
 KEY_FILE = pathlib.Path(os.environ.get("MPT_KEY_FILE", "/root/.marketpulse_terminal_key"))
 INDEX = {"NIFTY": (256265, "NSE:NIFTY 50"), "SENSEX": (265, "BSE:SENSEX"), "BANKNIFTY": (260105, "NSE:NIFTY BANK")}
@@ -1102,6 +1103,15 @@ class Hub:
                     print("bots loop:", repr(ex), flush=True)
             await self.nap(10)
 
+    async def mood(self) -> None:
+        """Passes on the reading mood.py writes every 15 minutes. The app itself hides an old one."""
+        while True:
+            with contextlib.suppress(OSError, ValueError):
+                d = json.loads(MOOD_FILE.read_text())
+                if d != self.last.get("mood"):
+                    await self.send("mood", d)
+            await self.nap(5)
+
     async def plans(self) -> None:
         """OI + Chart page: every 2 s, the same checks the bot makes once a minute."""
         while True:
@@ -1223,7 +1233,7 @@ async def health(_):
 @contextlib.asynccontextmanager
 async def life(_):
     key()
-    tasks = [asyncio.create_task(f()) for f in (HUB.ticks, HUB.quotes, HUB.oi, HUB.positions, HUB.bots, HUB.plans, HUB.pushes)]
+    tasks = [asyncio.create_task(f()) for f in (HUB.ticks, HUB.quotes, HUB.oi, HUB.positions, HUB.bots, HUB.plans, HUB.pushes, HUB.mood)]
     yield
     for t in tasks:
         t.cancel()

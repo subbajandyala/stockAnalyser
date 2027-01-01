@@ -60,16 +60,17 @@ function viewConn(d) {
   if (S.need) { asked = false; go('set'); setPage(); } else if (d.c === 'ok' && (!asked || was !== 'ok')) { if (!asked && S.page === 'set') go('desk'); asked = true; askCandles(); }
   banner();
 }
-function demo() { disconnect(); Object.assign(S, { demo: true, alerts: [], candles: {}, err: {}, plan: null, seen: 1, newFrom: 0 }); setConn('demo', 'Demo, made-up numbers'); link = { send: () => {}, close: () => {} }; const l = startDemo(on); link = l; askCandles(); go('desk'); }
+function demo() { disconnect(); Object.assign(S, { demo: true, alerts: [], candles: {}, err: {}, plan: null, mood: null, seen: 1, newFrom: 0 }); setConn('demo', 'Demo, made-up numbers'); link = { send: () => {}, close: () => {} }; const l = startDemo(on); link = l; askCandles(); go('desk'); }
 
 // ── messages ──
 function on(t, d) {
-  if (S.cfg.view && [...(S.demo ? ['alert'] : []), 'feed', 'plan', 'pos', 'pos_err', 'bots', 'did'].includes(t)) return;                 // the demo sends these too
+  if (S.cfg.view && [...(S.demo ? ['alert'] : []), 'feed', 'plan', 'pos', 'pos_err', 'bots', 'did', 'mood'].includes(t)) return;                 // the demo sends these too
   if (t === 'conn') viewConn(d);
   else if (t === 'load') { S.load = d.done < d.of ? `Loading today's ${d.sym} OI, ${Math.round(d.done / d.of * 100)}%` : ''; if (S.page === 'desk') dirPanel(); if (S.page === 'oi') oiPage(); }
   else if (t === 'hello') { S.alerts = S.cfg.view && S.demo ? VIEWDEMO : d.alerts || []; S.err = {}; askCandles(); renderAlerts(); if (S.page === 'al') { visit(); alertsPage(); } nav(); }
-  else if (t === 'tick') { S.tick = d; header(); liveBar(); if (S.page === 'desk') dirPanel(); }
+  else if (t === 'tick') { S.tick = d; header(); liveBar(); if (S.page === 'desk') { dirPanel(); mood(); } }
   else if (t === 'marks') { S.marks = d; if (S.cfg.view) for (const x of Object.values(d)) for (const l of Object.values(x)) l.forEach((m) => { m.bot = false; }); if (S.page === 'desk') drawChart(false); if (S.page === 'sig') sigPage(); }
+  else if (t === 'mood') { S.mood = d; if (S.page === 'desk') mood(); }
   else if (t === 'plan') { S.plan = d; if (S.page === 'sig') cards(); }
   else if (t === 'oi') { S.oi = d; if (S.page === 'sig') sigPage(); if (S.page === 'oi') oiPage(); if (S.page === 'desk') { dirPanel(); levelLines(); } }
   else if (t === 'feed') { S.feed = d; if (S.page === 'bots') botsPage(); if (S.page === 'sig') sigPage(); }
@@ -230,6 +231,18 @@ function attn() {
   fill(n, el('h2', '', 'My positions'), ...(open.length ? open.slice(0, 4).map((r) => el('div', 'attn-row', el('div', '', el('b', '', r.ts), el('span', 'n ' + tone(r.pnl), sgn(r.pnl, (v) => '₹' + num(v)))),
     el('div', r.warn.length ? (r.warn.some((w) => w[1] >= 3) ? 'dn' : 'warn') : 'mut', r.warn.length ? r.warn.map((w) => w[2]).join(', ') : `stop at ₹${num(r.stop, 1)}`))) : [el('div', 'empty', 'No open positions.')]));
 }
+// How big the next hour may be, never which way. A reading older than 20 minutes is not shown.
+const MOODS = ['Calm', 'Quiet', 'Normal', 'Lively', 'Wild'];
+function mood() {
+  if (S.cfg.view) return;
+  const n = $('mood'), m = S.mood, now = S.tick ? S.tick.min : '', mins = (x) => +x.slice(0, 2) * 60 + +x.slice(3, 5);
+  const age = m && now.slice(0, 10) === m.day ? mins(now.slice(11)) - mins(m.at) : -1, sig = m && age >= 0 && age <= 20 ? JSON.stringify(m) : 'none';
+  if (n.dataset.sig === sig) return; n.dataset.sig = sig;
+  const row = (a, b) => el('div', 'moodrow', el('span', '', a), el('b', '', b)), head = el('h2', '', 'Market mood: NIFTY, next hour');
+  if (sig === 'none') { fill(n, head, el('div', 'empty', 'No reading now. It updates every 15 minutes, 9:45 to 14:45.')); return; }
+  fill(n, head, el('div', 'moodtop', el('b', '', MOODS[m.grade]), el('span', 'note', 'from ' + m.at)), el('div', 'scale', ...MOODS.map((x, i) => el('span', i === m.grade ? 'on' : '', x))),
+    row('Likely biggest move', `about ${num(m.pts)} points`), row(`Chance of ${num(m.big)}+ points`, m.chance + '%'), el('p', 'sidenote', 'Up or down is not predicted. Does not affect orders.'));
+}
 function delta(rows, win) {
   const a = rows[rows.length - 1]; if (!a) return null; const m = (r) => +r[0].slice(0, 2) * 60 + +r[0].slice(3); let b;
   for (let i = rows.length - 2; i >= 0; i--) if (m(a) - m(rows[i]) >= win && rows[i][9] === a[9] && rows[i][10] === a[10]) { b = rows[i]; break; }
@@ -376,7 +389,7 @@ function setPage() {
 }
 
 function render() {
-  const p = S.page; if (p === 'desk') { seg($('syms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY'], ['BANKNIFTY', 'BANK']], S.sym, (v) => { S.sym = v; render(); if (!S.candles[v]) askCandles(); }); seg($('tfs'), [1, 3, 5, ...(S.cfg.view ? [] : [10]), 15].map((t) => [t, t + 'm']), S.tf, (v) => { S.tf = v; render(); }); drawChart(true); attn(); dirPanel(); renderAlerts(); }
+  const p = S.page; if (p === 'desk') { seg($('syms'), [['SENSEX', 'SENSEX'], ['NIFTY', 'NIFTY'], ['BANKNIFTY', 'BANK']], S.sym, (v) => { S.sym = v; render(); if (!S.candles[v]) askCandles(); }); seg($('tfs'), [1, 3, 5, ...(S.cfg.view ? [] : [10]), 15].map((t) => [t, t + 'm']), S.tf, (v) => { S.tf = v; render(); }); drawChart(true); attn(); mood(); dirPanel(); renderAlerts(); }
   if (p === 'al') alertsPage();
   if (p === 'sig') { sigPage(); if (!S.candles[S.sigsym]) askCandles(); }
   if (p === 'pos') posPage(); if (p === 'oi') oiPage(); if (p === 'bots') botsPage(); if (p === 'set') setPage(); stopBtn();

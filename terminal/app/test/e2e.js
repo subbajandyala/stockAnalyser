@@ -16,6 +16,7 @@ const until = async (f, what) => { for (let i = 0; i < 80; i++) { if (await f())
     assert.deepEqual(await w.evaluate(() => [...document.querySelectorAll('.page.on .bar, .page.on .panel')].filter((x) => x.scrollWidth > x.clientWidth + 1).map((x) => x.id || x.className)), [], n + ' has something cut off');
     await w.screenshot({ path: path.join(shots, id + '.png') });
   }
+  await w.click('nav button:has-text("Live desk")'); assert.match(await w.textContent('#mood'), /Quiet.*about 49 points.*10%/s); assert.equal(await w.textContent('#mood .scale .on'), 'Quiet');
   await w.click('nav button:has-text("OI + Chart")'); await w.click('.card[data-sym=NIFTY]'); await w.waitForTimeout(700); assert.match(await w.textContent('#sighead'), /NIFTY, 3 min/); assert.ok(await w.locator('#sigfeed .pick').count() > 3); await w.locator('#sigfeed .pick').nth(2).click(); await w.waitForTimeout(400); assert.match(await w.textContent('#info2'), /Latest/); await w.click('#pats2 button:has-text("Bot")'); await w.waitForTimeout(300); await w.click('#pats2 button:has-text("Off")'); await w.waitForTimeout(300); await w.click('#pats2 button:has-text("All")'); await w.waitForTimeout(400); assert.equal(await w.locator('.step').count(), 6);
   await w.screenshot({ path: path.join(shots, 'sig2.png') });
   await w.click('#stop'); await w.screenshot({ path: path.join(shots, 'stop.png') });
@@ -37,7 +38,9 @@ const until = async (f, what) => { for (let i = 0; i < 80; i++) { if (await f())
   await w.fill('#host', host); await w.fill('#key', 'wrong'); await w.click('form button:not([type=button])');
   await until(async () => /Wrong key/.test(await w.textContent('#conn')), 'wrong key is shown');
   await w.click('nav button:has-text("Settings")'); await w.fill('#key', 'right'); await w.click('form button:not([type=button])');
-  await w.waitForSelector('.conn.ok'); await until(async () => /25,001/.test(await w.textContent('#quotes')), 'price');
+  await w.waitForSelector('.conn.ok'); await until(async () => /25,001/.test(await w.textContent('#quotes')), 'price'); assert.match(await w.textContent('#mood'), /No reading now/);
+  say('mood', { day: '2026-01-15', at: '09:45', grade: 4, pts: 120, big: 75, chance: 51 }); await w.waitForSelector('#mood .moodtop b:has-text("Wild")');
+  say('mood', { day: '2026-01-15', at: '09:30', grade: 4, pts: 120, big: 75, chance: 51 }); await w.waitForSelector('#mood:has-text("No reading now")');   // too old
   const saved = fs.readFileSync(path.join(dir, 'connection.json'), 'utf8'); assert.ok(!saved.includes('right'), 'key is stored in plain text');
   say('alert', { id: '1', ts: Math.floor(Date.now() / 1000), time: '10:00', sev: 3, title: 'No stop <img src=x>', text: 'test' }); await w.waitForSelector('#alerts b:has-text("No stop <img src=x>")');
   await w.waitForSelector('nav .new:has-text("1 new")'); say('alert', { id: '2', ts: Math.floor(Date.now() / 1000) + 5, day: '2026-01-15', time: '10:01', sev: 2, bot: 'OI bot', label: 'BUY', group: 'buy', side: 'CE', title: 'NIFTY BUY CE', text: 'x' }); await w.waitForSelector('nav .new:has-text("2 new")');

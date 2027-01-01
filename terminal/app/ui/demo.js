@@ -73,6 +73,7 @@ window.startDemo = function (emit) {
     }
   }
   emit('marks', marks);
+  emit('mood', { day, at: '11:30', grade: 1, pts: 49, big: 75, chance: 10 });
   const tick = () => {
     if (i % 10 === 0) plan(i % 20 === 0);
     for (const s in spots) spots[s] += rnd() * base[s][1] * 0.4;

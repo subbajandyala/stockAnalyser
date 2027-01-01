@@ -14,8 +14,12 @@ for k, d in (("MPT_ROOT", "r"), ("MPT_PULSE", "p"), ("MPT_IOS", "i")):
     os.environ[k] = str(T / d)
 os.environ["MPT_KEY_FILE"] = str(T / "key")
 os.environ["MPT_ALERTS"] = str(T / "alerts.jsonl")
+os.environ["MPT_MOOD"] = str(T / "mood.json")
 os.environ["MPT_NTFY"] = "ws://127.0.0.1:9"        # nothing listens there
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import numpy as np  # noqa: E402
+
+import mood as M  # noqa: E402
 import server as S  # noqa: E402
 
 LOG = """===== OI trend 2026-12-29 (Tuesday) =====
@@ -307,6 +311,46 @@ class PatternAlerts(unittest.TestCase):
     def test_label(self):
         x = S.push_item({"id": "1", "time": 0, "title": "📐 NIFTY BULLISH → CE: squeeze breakout ↑ 25,126", "topic": "x"}, {})
         self.assertEqual((x["label"], x["group"], x["bot"], x["side"]), ("PATTERN", "info", "Patterns", "CE"))
+
+
+
+class Mood(unittest.TestCase):
+    def data(self, days=60):
+        rg, out = np.random.default_rng(5), {}
+        for n, p in (("NIFTY", 25000.0), ("BANKNIFTY", 60000.0), ("VIX", 13.0)):
+            rows = []
+            for d in range(20000, 20000 + days):
+                for m in range(375):
+                    o, p = p, p * (1 + rg.normal() * 2e-4)
+                    rows.append((d * 86400 + (555 + m) * 60, o, max(o, p) * 1.0001, min(o, p) * 0.9999, p))
+            out[n] = np.array(rows)
+        return out
+
+    def test_future_candles_do_not_matter(self):
+        m, a = json.loads((pathlib.Path(M.__file__).parent / "mood_model.json").read_text()), self.data()
+        today = 20059
+        full = M.reading(m, a, today, 120)
+        cut = {n: x[x[:, 0] < today * 86400 + (555 + 120) * 60] for n, x in a.items()}
+        self.assertEqual(full, M.reading(m, cut, today, 120))
+        self.assertEqual(full["at"], "11:15")
+        self.assertIn(full["grade"], range(5))
+
+    def test_missing_candles_give_no_reading(self):
+        m, a = json.loads((pathlib.Path(M.__file__).parent / "mood_model.json").read_text()), self.data()
+        a["NIFTY"] = a["NIFTY"][a["NIFTY"][:, 0] < 20059 * 86400 + 600 * 60]
+        for day in (20059, 20061):
+            with self.assertRaises(ValueError):
+                M.reading(m, a, day, 120)
+
+    def test_server_passes_it_on(self):
+        async def go():
+            h = S.Hub()
+            S.MOOD_FILE.write_text('{"grade": 2}')
+            t = asyncio.create_task(h.mood())
+            await asyncio.sleep(0.1)
+            t.cancel()
+            return h.last.get("mood")
+        self.assertEqual(asyncio.run(go()), {"grade": 2})
 
 
 if __name__ == "__main__":

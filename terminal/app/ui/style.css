@@ -34,7 +34,7 @@ h1{font-size:19px;margin:0;font-weight:600}h2{font-size:14px;margin:0 0 8px;font
 .chartbox{display:flex;flex-direction:column;gap:10px;min-height:0;min-width:0}.chart{flex:1;min-height:0;position:relative}
 .oi .chartbox{flex:3;min-height:230px}.oi .chartbox.small{flex:2;min-height:150px;gap:4px}
 .key{margin-left:auto;color:var(--mut);font-size:12.5px;display:flex;align-items:center;gap:7px}.key i{width:14px;height:3px;background:currentColor;margin-left:8px}
-.side{display:flex;flex-direction:column;gap:14px;min-height:0}.grow{flex:1;min-height:120px;display:flex;flex-direction:column}
+.side{display:flex;flex-direction:column;gap:14px;min-height:0;overflow-y:auto}.side>*{flex-shrink:0}.grow{flex:1;min-height:120px;display:flex;flex-direction:column}
 .list{overflow:auto;flex:1;margin:0 -6px;padding:0 6px;user-select:text}
 .item{display:grid;grid-template-columns:44px 1fr;gap:8px;padding:7px 0;border-top:1px solid var(--line)}.item:first-child{border:0}
 .item time{color:var(--mut);font-size:12.5px;line-height:20px}.item b{font-weight:600}.item p{margin:1px 0 0;color:var(--mut);font-size:13px;overflow-wrap:anywhere}
@@ -81,3 +81,7 @@ input[type=text],input[type=password]{font:14px var(--num);background:#0b0e12;co
 
 /* View edition: nothing about an account, no buttons */
 .view #stop, .view #attn, .view #sidetab { display: none; }
+.view #mood{display:none}
+.moodtop{display:flex;justify-content:space-between;align-items:baseline;gap:10px}.moodtop b{font-size:20px;font-weight:600}
+.scale{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;margin:8px 0 10px}.scale span{border-top:4px solid #2b3743;padding-top:4px;color:var(--mut);font-size:12.5px;text-align:center}.scale .on{border-color:var(--acc);color:var(--ink);font-weight:600}
+.moodrow{display:flex;justify-content:space-between;gap:10px;color:var(--mut)}.moodrow b{color:var(--ink);font:600 13.5px var(--num)}#mood .sidenote{margin:8px 0 0}
